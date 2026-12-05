@@ -96,6 +96,17 @@ export interface TaskPlan {
   updatedAt: string;
 }
 
+export type ManagedAgentStatus = 'connecting' | 'idle' | 'thinking' | 'active' | 'offline';
+
+export interface ManagedAgentState {
+  status: ManagedAgentStatus;
+  detail: string;
+  runtime: string;
+  hasApiKey?: boolean;
+  latencyMs?: number;
+  lastCheckedAt?: string;
+}
+
 export interface AgentSkill {
   id: string;
   name: string;
@@ -160,6 +171,51 @@ export interface VideoGenerationJob {
   status: 'idle' | 'generating' | 'completed' | 'error';
   error?: string;
   createdAt: string;
+}
+
+export type VideoTimelineGenerationMode =
+  | 'text-to-video'
+  | 'image-to-video'
+  | 'interpolate'
+  | 'extend';
+
+export type VideoTransitionType =
+  | 'cut'
+  | 'crossfade'
+  | 'dissolve'
+  | 'dip-to-black'
+  | 'wipe-left'
+  | 'omni-morph';
+
+export type VideoTimelineResolution = '360p' | '720p' | '1080p' | '4k';
+
+export interface VideoTimelineFrame {
+  dataUrl: string;
+  base64: string;
+  mimeType: string;
+  label: string;
+}
+
+export interface VideoTimelineClip {
+  id: string;
+  title: string;
+  prompt: string;
+  cameraMotion: string;
+  mode: VideoTimelineGenerationMode;
+  durationSec: number; // 3..15 (3..10 for interpolate/extend)
+  transitionOut: VideoTransitionType;
+  transitionDurationSec: number; // 0..2.0
+  startFrame?: VideoTimelineFrame;
+  endFrame?: VideoTimelineFrame;
+  filmstripFrames: string[]; // Extracted data URLs for frame-by-frame strip preview
+  videoDataUrl?: string;
+  interactionId?: string;
+  parentInteractionId?: string;
+  latencyMs?: number;
+  totalTokens?: number;
+  status: 'draft' | 'generating' | 'ready' | 'error';
+  error?: string;
+  updatedAt: string;
 }
 
 export interface WorkflowNode {

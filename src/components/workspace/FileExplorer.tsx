@@ -24,6 +24,7 @@ interface FileExplorerProps {
   files: WorkspaceFile[];
   activeFileId: string;
   modifiedPaths: Set<string>;
+  directoryFocus?: { path: string; nonce: number } | null;
   onSelectFile: (fileId: string) => void;
   onCreateFile: (path: string, initialContent?: string) => void;
   onRenameFile: (fileId: string, newPath: string) => void;
@@ -64,6 +65,7 @@ export function FileExplorer({
   files,
   activeFileId,
   modifiedPaths,
+  directoryFocus,
   onSelectFile,
   onCreateFile,
   onRenameFile,
@@ -124,6 +126,31 @@ export function FileExplorer({
   useEffect(() => {
     setHighlightedIdx(query.trim() && orderedVisibleFiles.length > 0 ? 0 : -1);
   }, [query, onlyModified, orderedVisibleFiles.length]);
+
+  // Navigate to a parent directory when clicked from WorkspaceBreadcrumbs
+  useEffect(() => {
+    if (!directoryFocus) return;
+    const cleanDir = directoryFocus.path.replace(/^\/+|\/+$/g, '');
+    setOnlyModified(false);
+    setViewMode('tree');
+    if (!cleanDir) {
+      setQuery('');
+      setCollapsedDirs(new Set());
+      return;
+    }
+    setQuery(`${cleanDir}/**`);
+    // Ensure clicked directory and all its ancestor directories are expanded
+    const parts = cleanDir.split('/');
+    setCollapsedDirs((prev) => {
+      const next = new Set(prev);
+      let acc = '';
+      for (const part of parts) {
+        acc = acc ? `${acc}/${part}` : part;
+        next.delete(acc);
+      }
+      return next;
+    });
+  }, [directoryFocus]);
 
   const toggleDir = (dirPath: string) => {
     setCollapsedDirs((prev) => {

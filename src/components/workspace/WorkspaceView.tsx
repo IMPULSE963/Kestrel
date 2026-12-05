@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -23,13 +23,16 @@ import { usePlatform } from '../../store/PlatformContext';
 import { computeLineDiff } from '../../lib/diff';
 import { estimateTokens, TokenSegment } from '../../lib/tokens';
 import { DEFAULT_ZIP_OPTIONS, exportProjectAsZip, formatBytes } from '../../lib/zipExport';
+import { useCollaborativeFile } from '../../hooks/useCollaborativeFile';
 import { ContextTokenBar } from '../shared/ContextTokenBar';
 import { AgentChatPanel, QueuedTaskRun } from './AgentChatPanel';
-import { FileExplorer } from './FileExplorer';
+import { FilesystemNavigator } from './FilesystemNavigator';
 import { GitHistoryView } from './GitHistoryView';
 import { GitCommitModal } from './GitCommitModal';
 import { TaskPlanner } from './TaskPlanner';
 import { WorkspaceSettingsModal } from './WorkspaceSettingsModal';
+import { CollaborativeBar } from './CollaborativeBar';
+import { WorkspaceBreadcrumbs } from './WorkspaceBreadcrumbs';
 import { TaskStep } from '../../types';
 
 type LeftTab = 'files' | 'tasks' | 'checkpoints' | 'skills';
@@ -80,23 +83,93 @@ export function WorkspaceView() {
     evalCases,
     recordTrace,
     pushToast,
+    setManagedAgentActivity,
     exportPlatformSnapshot,
     resetPlatformState,
   } = usePlatform();
 
   const [leftTab, setLeftTab] = useState<LeftTab>('files');
   const [editorMode, setEditorMode] = useState<EditorMode>('code');
+  const [directoryFocus, setDirectoryFocus] = useState<{ path: string; nonce: number } | null>(
+    null
+  );
   const [selectedCheckpointId, setSelectedCheckpointId] = useState<string | null>(
     checkpoints[0]?.id ?? null
   );
   const [queuedTask, setQueuedTask] = useState<QueuedTaskRun | null>(null);
   const [runningTaskStepId, setRunningTaskStepId] = useState<string | null>(null);
+  const [autoRunTasks, setAutoRunTasks] = useState(false);
+  const autoRunTasksRef = useRef(false);
+  autoRunTasksRef.current = autoRunTasks;
 
   const [commitMessage, setCommitMessage] = useState('');
   const [draftingCommit, setDraftingCommit] = useState(false);
   const [commitModalOpen, setCommitModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [exportingZip, setExportingZip] = useState(false);
+
+  // Real-time Yjs CRDT collaboration room (synced with ?room= query param)
+  const [collabRoomId, setCollabRoomId] = useState<string>(() => {
+    try {
+      const fromUrl = new URLSearchParams(window.location.search).get('room')?.trim();
+      if (fromUrl) return fromUrl.slice(0, 48);
+    } catch {
+      // Ignore
+    }
+    return 'main';
+  });
+  const [copiedInvite, setCopiedInvite] = useState(false);
+  const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const handleRemoteFileContent = useCallback(
+    (mergedContent: string) => {
+      updateFileContent(activeFile.id, mergedContent);
+    },
+    [activeFile.id, updateFileContent]
+  );
+
+  const collab = useCollaborativeFile({
+    roomId: collabRoomId,
+    filePath: activeFile.path,
+    currentContent: activeFile.content,
+    onRemoteContentChange: handleRemoteFileContent,
+    textareaRef: editorTextareaRef,
+  });
+
+  const handleChangeCollabRoom = (nextRoom: string) => {
+    setCollabRoomId(nextRoom);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('room', nextRoom);
+      window.history.replaceState({}, '', url.toString());
+    } catch {
+      // Ignore history errors in sandboxed iframes
+    }
+    pushToast(`Joined collaborative room "${nextRoom}"`, 'info');
+  };
+
+  const handleCopyInviteLink = async () => {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('room', collabRoomId);
+      await navigator.clipboard.writeText(url.toString());
+      setCopiedInvite(true);
+      pushToast(`Copied room link for "${collabRoomId}"`, 'success');
+      window.setTimeout(() => setCopiedInvite(false), 1800);
+    } catch {
+      pushToast('Failed to copy collaboration link', 'error');
+    }
+  };
+
+  const remotePeersByLine = useMemo(() => {
+    const map = new Map<number, typeof collab.remotePeers>();
+    for (const peer of collab.remotePeers) {
+      const list = map.get(peer.line) || [];
+      list.push(peer);
+      map.set(peer.line, list);
+    }
+    return map;
+  }, [collab.remotePeers]);
 
   const [newMcpName, setNewMcpName] = useState('');
   const [newMcpUrl, setNewMcpUrl] = useState('');
@@ -112,8 +185,8 @@ export function WorkspaceView() {
     [taskPlan.steps]
   );
 
-  const handleRunStepWithAgent = (step: TaskStep) => {
-    if (runningTaskStepId) return;
+  const handleRunStepWithAgent = (step: TaskStep, force = false) => {
+    if (runningTaskStepId && !force) return;
 
     if (step.targetFile) {
       const target = files.find((f) => f.path === step.targetFile);
@@ -144,6 +217,21 @@ export function WorkspaceView() {
     });
   };
 
+  const handleRunAllPendingTasks = () => {
+    if (runningTaskStepId) return;
+    const firstPending = taskPlan.steps.find((s) => s.status === 'pending');
+    if (!firstPending) return;
+    setAutoRunTasks(true);
+    autoRunTasksRef.current = true;
+    handleRunStepWithAgent(firstPending);
+  };
+
+  const handleStopAutoRunTasks = () => {
+    setAutoRunTasks(false);
+    autoRunTasksRef.current = false;
+    pushToast('Auto-run paused after current sub-task', 'info');
+  };
+
   const handleTaskSettled = (
     stepId: string,
     outcome: 'completed' | 'blocked',
@@ -151,12 +239,33 @@ export function WorkspaceView() {
   ) => {
     updateTaskStepStatus(stepId, outcome, note);
     setRunningTaskStepId(null);
-    pushToast(
-      outcome === 'completed'
-        ? 'Agent completed planned sub-task'
-        : 'Planned sub-task blocked due to agent error',
-      outcome === 'completed' ? 'success' : 'error'
-    );
+
+    if (outcome === 'blocked') {
+      setAutoRunTasks(false);
+      autoRunTasksRef.current = false;
+      pushToast('Planned sub-task blocked due to agent error', 'error');
+      return;
+    }
+
+    if (autoRunTasksRef.current) {
+      const nextStep = taskPlan.steps.find(
+        (s) => s.id !== stepId && s.status === 'pending'
+      );
+      if (nextStep) {
+        window.setTimeout(() => {
+          if (autoRunTasksRef.current) {
+            handleRunStepWithAgent(nextStep, true);
+          }
+        }, 250);
+        return;
+      }
+      setAutoRunTasks(false);
+      autoRunTasksRef.current = false;
+      pushToast('All planned sub-tasks completed by agent', 'success');
+      return;
+    }
+
+    pushToast('Agent completed planned sub-task', 'success');
   };
 
   const latestCheckpoint = checkpoints[0];
@@ -197,6 +306,7 @@ export function WorkspaceView() {
     if (quickLoading) return;
     setQuickLoading(action);
     setQuickError(null);
+    setManagedAgentActivity('thinking', `Running Quick Action: ${action} (${activeFile.path})`);
 
     try {
       const selectedModel = quickAskModel;
@@ -255,6 +365,7 @@ export function WorkspaceView() {
       });
     } finally {
       setQuickLoading(null);
+      setManagedAgentActivity('idle');
     }
   };
 
@@ -513,10 +624,11 @@ export function WorkspaceView() {
 
         {/* TAB: FILES */}
         {leftTab === 'files' && (
-          <FileExplorer
+          <FilesystemNavigator
             files={files}
             activeFileId={activeFile.id}
             modifiedPaths={modifiedPaths}
+            directoryFocus={directoryFocus}
             onSelectFile={(fileId) => {
               setActiveFileId(fileId);
               setProposal(null);
@@ -535,7 +647,10 @@ export function WorkspaceView() {
         {leftTab === 'tasks' && (
           <TaskPlanner
             activeRunningStepId={runningTaskStepId}
+            autoRunActive={autoRunTasks}
             onRunStepWithAgent={handleRunStepWithAgent}
+            onRunAllPending={handleRunAllPendingTasks}
+            onStopAutoRun={handleStopAutoRunTasks}
             onOpenFileByPath={(path) => {
               const match = files.find((f) => f.path === path);
               if (match) {
@@ -871,17 +986,27 @@ export function WorkspaceView() {
 
       {/* CENTER CANVAS: Editor + Low-Latency Intelligence Bar + Diff Proposals */}
       <section className="flex flex-col min-w-0 min-h-0 bg-[#0B0D11]">
-        {/* File Header Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-[#242A35] bg-[#12151B]">
-          <div className="flex items-center gap-3 min-w-0">
-            <span className="font-mono text-xs font-medium text-[#F1F5F9] truncate">
-              {activeFile.path}
-            </span>
-            <span className="text-xs text-[#64748B] font-mono tabular-nums whitespace-nowrap">
-              {activeFile.language} · {lineCount} lines
-              {modifiedPaths.has(activeFile.path) ? ' · modified' : ''}
-            </span>
-          </div>
+        {/* File Header Bar with Dynamic Breadcrumbs */}
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2 border-b border-[#242A35] bg-[#12151B]">
+          <WorkspaceBreadcrumbs
+            files={files}
+            activeFile={activeFile}
+            modifiedPaths={modifiedPaths}
+            lineCount={lineCount}
+            onSelectFile={(fileId) => {
+              setActiveFileId(fileId);
+              setProposal(null);
+              setEditorMode('code');
+            }}
+            onNavigateDirectory={(dirPath) => {
+              setLeftTab('files');
+              setDirectoryFocus({ path: dirPath, nonce: Date.now() });
+              pushToast(
+                dirPath ? `Navigated Explorer to ${dirPath}/` : 'Navigated Explorer to workspace root',
+                'info'
+              );
+            }}
+          />
 
           <div className="flex items-center gap-2">
             <button
@@ -993,6 +1118,20 @@ export function WorkspaceView() {
           </span>
         </div>
 
+        {/* Real-Time Yjs Collaboration & Presence Bar */}
+        <CollaborativeBar
+          roomId={collabRoomId}
+          onChangeRoomId={handleChangeCollabRoom}
+          connectionStatus={collab.connectionStatus}
+          peers={collab.peers}
+          remotePeers={collab.remotePeers}
+          localPeer={collab.localPeer}
+          onChangeLocalName={collab.setLocalName}
+          crdtOpsCount={collab.crdtOpsCount}
+          onCopyInviteLink={handleCopyInviteLink}
+          copiedInvite={copiedInvite}
+        />
+
         {/* Quick Action Error Banner */}
         {quickError && (
           <div className="mx-4 mt-3 px-3 py-2 rounded-md border border-red-900/60 bg-red-950/30 flex items-center justify-between gap-2 text-xs text-red-300">
@@ -1101,19 +1240,75 @@ export function WorkspaceView() {
             />
           ) : editorMode === 'code' ? (
             <div className="flex-1 flex min-h-0 overflow-auto bg-[#0B0D11]">
-              {/* Line Numbers */}
+              {/* Line Numbers with Live Remote Collaborator Cursor Indicators */}
               <div
                 aria-hidden="true"
-                className="select-none py-4 pl-3 pr-3 text-right font-mono text-xs leading-6 text-[#475569] tabular-nums bg-[#0B0D11] border-r border-[#181C24] shrink-0"
+                className="select-none py-4 pl-3 pr-2.5 text-right font-mono text-xs leading-6 text-[#475569] tabular-nums bg-[#0B0D11] border-r border-[#181C24] shrink-0"
               >
-                {Array.from({ length: lineCount }, (_, idx) => (
-                  <div key={idx}>{idx + 1}</div>
-                ))}
+                {Array.from({ length: lineCount }, (_, idx) => {
+                  const lineNum = idx + 1;
+                  const linePeers = remotePeersByLine.get(lineNum);
+                  const primaryPeer = linePeers?.[0];
+                  return (
+                    <div
+                      key={idx}
+                      title={
+                        linePeers
+                          ? linePeers
+                              .map((p) => `${p.name} (Ln ${p.line}, Col ${p.col})`)
+                              .join(', ')
+                          : undefined
+                      }
+                      className="flex items-center justify-end gap-1.5 pr-1"
+                      style={
+                        primaryPeer
+                          ? {
+                              borderRight: `2px solid ${primaryPeer.color}`,
+                              color: primaryPeer.color,
+                            }
+                          : undefined
+                      }
+                    >
+                      <span>{lineNum}</span>
+                    </div>
+                  );
+                })}
               </div>
               <textarea
+                ref={editorTextareaRef}
                 spellCheck={false}
                 value={activeFile.content}
-                onChange={(e) => updateFileContent(activeFile.id, e.target.value)}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  collab.applyLocalTextChange(nextVal);
+                  updateFileContent(activeFile.id, nextVal);
+                  collab.updateCursor(
+                    e.currentTarget.selectionStart,
+                    e.currentTarget.selectionEnd,
+                    nextVal
+                  );
+                }}
+                onSelect={(e) => {
+                  collab.updateCursor(
+                    e.currentTarget.selectionStart,
+                    e.currentTarget.selectionEnd,
+                    activeFile.content
+                  );
+                }}
+                onKeyUp={(e) => {
+                  collab.updateCursor(
+                    e.currentTarget.selectionStart,
+                    e.currentTarget.selectionEnd,
+                    activeFile.content
+                  );
+                }}
+                onClick={(e) => {
+                  collab.updateCursor(
+                    e.currentTarget.selectionStart,
+                    e.currentTarget.selectionEnd,
+                    activeFile.content
+                  );
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Tab') {
                     e.preventDefault();
@@ -1122,9 +1317,11 @@ export function WorkspaceView() {
                     const end = el.selectionEnd;
                     const next =
                       activeFile.content.slice(0, start) + '  ' + activeFile.content.slice(end);
+                    collab.applyLocalTextChange(next);
                     updateFileContent(activeFile.id, next);
                     requestAnimationFrame(() => {
                       el.selectionStart = el.selectionEnd = start + 2;
+                      collab.updateCursor(start + 2, start + 2, next);
                     });
                   }
                 }}

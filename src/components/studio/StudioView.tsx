@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  Clapperboard,
   Code2,
   Copy,
   Film,
@@ -18,8 +19,7 @@ import { GeminiModelId, GeminiTextModel, TEXT_MODELS, WorkflowNode } from '../..
 import { estimateTokens, TokenSegment } from '../../lib/tokens';
 import { ContextTokenBar } from '../shared/ContextTokenBar';
 import { VideoAnimatorPanel } from './VideoAnimatorPanel';
-
-type StudioTab = 'video' | 'schema' | 'workflow';
+import { VideoTimelineEditor } from './VideoTimelineEditor';
 
 export function StudioView() {
   const {
@@ -32,6 +32,7 @@ export function StudioView() {
     workflowNodes,
     setWorkflowNodes,
     videoJobs,
+    timelineClips,
     tokenBudgetCap,
     setTokenBudgetCap,
     studioTab,
@@ -321,6 +322,52 @@ console.log(interaction.output_text);`;
   };
 
   const studioTokenTelemetry = useMemo(() => {
+    if (studioTab === 'timeline') {
+      const keyframeCount = timelineClips.reduce(
+        (sum, c) => sum + (c.startFrame ? 1 : 0) + (c.endFrame ? 1 : 0),
+        0
+      );
+      const clipPromptsText = timelineClips
+        .map((c) => `${c.title}: ${c.prompt} (${c.cameraMotion}, ${c.durationSec}s)`)
+        .join('\n');
+      const renderedCount = timelineClips.filter((c) => c.status === 'ready').length;
+      const segments: TokenSegment[] = [
+        {
+          id: 'timeline-keyframes',
+          label: 'Keyframe Images',
+          tokens: keyframeCount * 258,
+          colorClass: 'bg-sky-500',
+          dotColorClass: 'bg-sky-400',
+          detail: `${keyframeCount} keyframe${keyframeCount === 1 ? '' : 's'} attached`,
+        },
+        {
+          id: 'timeline-prompts',
+          label: 'Clip Prompts & Motion',
+          tokens: estimateTokens(clipPromptsText),
+          colorClass: 'bg-[#3B82F6]',
+          dotColorClass: 'bg-[#60A5FA]',
+          detail: `${timelineClips.length} timeline clip${timelineClips.length === 1 ? '' : 's'}`,
+        },
+        {
+          id: 'timeline-renders',
+          label: 'Rendered Omni Clips',
+          tokens: renderedCount * 128,
+          colorClass: 'bg-indigo-400',
+          dotColorClass: 'bg-indigo-400',
+          detail: `${renderedCount} / ${timelineClips.length} clips rendered`,
+        },
+      ];
+      return {
+        scopeLabel: 'Studio Timeline Context',
+        model: 'gemini-omni-1.2-flash' as GeminiModelId,
+        segments,
+        rawContext: clipPromptsText,
+        lastReportedApiTokens: [...timelineClips]
+          .reverse()
+          .find((c) => typeof c.totalTokens === 'number')?.totalTokens,
+      };
+    }
+
     if (studioTab === 'video') {
       const priorChainText = videoJobs.map((j) => j.prompt).join('\n');
       const imageTokens = studioHasImage ? 258 : 0;
@@ -444,6 +491,7 @@ console.log(interaction.output_text);`;
     studioVideoDraft,
     studioHasImage,
     videoJobs,
+    timelineClips,
     promptSchema,
     files,
     skills,
@@ -467,6 +515,18 @@ console.log(interaction.output_text);`;
       {/* Studio Sub-Navigation Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-2.5 border-b border-[#242A35] bg-[#12151B]">
         <div className="flex items-center gap-1 p-0.5 rounded-md bg-[#0B0D11] border border-[#242A35]">
+          <button
+            type="button"
+            onClick={() => setStudioTab('timeline')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              studioTab === 'timeline'
+                ? 'bg-[#181C24] text-[#F1F5F9]'
+                : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+            }`}
+          >
+            <Clapperboard className="w-3.5 h-3.5" />
+            <span>Video Timeline</span>
+          </button>
           <button
             type="button"
             onClick={() => setStudioTab('video')}
@@ -505,15 +565,21 @@ console.log(interaction.output_text);`;
           </button>
         </div>
 
-        <span className="text-xs text-[#64748B] font-mono">
+        <span className="text-xs text-[#64748B] font-mono tabular-nums">
+          {studioTab === 'timeline' &&
+            `gemini-omni-1.2-flash · ${timelineClips.length} clips · ${timelineClips.reduce(
+              (acc, c) => acc + c.durationSec,
+              0
+            )}s sequence`}
           {studioTab === 'video' && 'gemini-omni-1.2-flash · 16:9 & 9:16'}
           {studioTab === 'schema' && 'Structured response_format · TypeScript & Python export'}
           {studioTab === 'workflow' && `Active input: ${activeFile.path}`}
         </span>
       </div>
 
-      {/* TAB 1: IMAGE-TO-VIDEO ANIMATOR */}
+      {/* TAB CONTENT */}
       <div className="flex-1 min-h-0 overflow-hidden">
+        {studioTab === 'timeline' && <VideoTimelineEditor />}
         {studioTab === 'video' && <VideoAnimatorPanel />}
 
         {/* TAB 2: PROMPT & JSON SCHEMA DESIGNER */}

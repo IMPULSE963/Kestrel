@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clapperboard,
   ClipboardCheck,
   Code2,
   Columns2,
@@ -33,6 +34,7 @@ const STUDIO_PROJECTS: Array<{
   label: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
+  { id: 'timeline', label: 'Video Timeline', icon: Clapperboard },
   { id: 'video', label: 'Image-to-Video', icon: Film },
   { id: 'schema', label: 'Prompt & Schema', icon: Code2 },
   { id: 'workflow', label: 'Workflow Pipeline', icon: Workflow },
@@ -60,6 +62,7 @@ export function Breadcrumbs() {
     studioTab,
     setStudioTab,
     videoJobs,
+    timelineClips,
     promptSchema,
     workflowNodes,
     labTab,
@@ -132,6 +135,11 @@ export function Breadcrumbs() {
   const LabSectionIcon = currentLabSection.icon;
 
   const studioLeafLabel = useMemo(() => {
+    if (studioTab === 'timeline') {
+      const totalSec = timelineClips.reduce((sum, c) => sum + c.durationSec, 0);
+      const ready = timelineClips.filter((c) => c.status === 'ready').length;
+      return `Omni Sequence (${timelineClips.length} clips · ${totalSec}s · ${ready} ready)`;
+    }
     if (studioTab === 'video') {
       const latestPrompt = videoJobs[0]?.prompt?.trim().replace(/\s+/g, ' ');
       if (latestPrompt) {
@@ -159,10 +167,10 @@ export function Breadcrumbs() {
     }
     const enabledCount = workflowNodes.filter((n) => n.enabled).length;
     return `Agent Pipeline (${enabledCount} stages)`;
-  }, [studioTab, videoJobs, promptSchema.jsonSchemaText, workflowNodes]);
+  }, [studioTab, timelineClips, videoJobs, promptSchema.jsonSchemaText, workflowNodes]);
 
   const studioActiveModel = useMemo(() => {
-    if (studioTab === 'video') return 'gemini-omni-1.2-flash';
+    if (studioTab === 'timeline' || studioTab === 'video') return 'gemini-omni-1.2-flash';
     if (studioTab === 'schema') return promptSchema.model;
     return workflowNodes.find((n) => n.enabled && n.model)?.model || 'gemini-4-neon';
   }, [studioTab, promptSchema.model, workflowNodes]);
@@ -480,7 +488,9 @@ export function Breadcrumbs() {
         {activePillar === 'studio' && (
           <span>
             {studioActiveModel}
-            {studioTab === 'video' && videoJobs.length > 0
+            {studioTab === 'timeline'
+              ? ` · ${timelineClips.length} clip${timelineClips.length === 1 ? '' : 's'}`
+              : studioTab === 'video' && videoJobs.length > 0
               ? ` · ${videoJobs.length} render${videoJobs.length === 1 ? '' : 's'}`
               : ''}
           </span>

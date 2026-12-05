@@ -64,6 +64,7 @@ export function AgentChatPanel({
     updateThread,
     recordTrace,
     pushToast,
+    setManagedAgentActivity,
     workspaceChatDraft: input,
     setWorkspaceChatDraft: setInput,
     workspaceAttachFile: attachActiveFile,
@@ -192,6 +193,12 @@ export function AgentChatPanel({
     if (taskRun) {
       setActiveTaskTitle(taskRun.title);
     }
+    setManagedAgentActivity(
+      'connecting',
+      taskRun
+        ? `Dispatching task step: ${taskRun.title}`
+        : `Opening stream to ${activeThread.model}...`
+    );
 
     const startedAt = Date.now();
     let streamedText = '';
@@ -227,6 +234,11 @@ export function AgentChatPanel({
         throw new Error(errBody || `Chat request failed with status ${response.status}`);
       }
 
+      setManagedAgentActivity(
+        'thinking',
+        taskRun ? `Reasoning on step: ${taskRun.title}` : `${activeThread.model} reasoning...`
+      );
+
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -253,6 +265,14 @@ export function AgentChatPanel({
           }
 
           if (evt.type === 'delta' && typeof evt.text === 'string') {
+            if (streamedText.length === 0) {
+              setManagedAgentActivity(
+                'active',
+                taskRun
+                  ? `Streaming solution for: ${taskRun.title}`
+                  : `Streaming from ${activeThread.model}...`
+              );
+            }
             streamedText += evt.text;
             updateThread(activeThread.id, (t) => ({
               ...t,
@@ -261,6 +281,9 @@ export function AgentChatPanel({
               ),
             }));
           } else if (evt.type === 'thought' && typeof evt.text === 'string') {
+            if (streamedThought.length === 0) {
+              setManagedAgentActivity('thinking', `${activeThread.model} thinking...`);
+            }
             streamedThought += evt.text;
             updateThread(activeThread.id, (t) => ({
               ...t,
@@ -341,6 +364,7 @@ export function AgentChatPanel({
     } finally {
       setIsStreaming(false);
       setActiveTaskTitle(null);
+      setManagedAgentActivity('idle');
     }
   };
 

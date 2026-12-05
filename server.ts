@@ -1,8 +1,11 @@
 import 'dotenv/config';
 import express from 'express';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
+import { WebSocketServer, WebSocket } from 'ws';
+import * as Y from 'yjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -130,11 +133,95 @@ function resolveModel(requested: unknown, fallback = 'gemini-4-hydrogen'): strin
   return fallback;
 }
 
+interface CollabPeer {
+  peerId: string;
+  name: string;
+  color: string;
+  line: number;
+  col: number;
+  selectionStart: number;
+  selectionEnd: number;
+  updatedAt: number;
+}
+
+interface CollabRoom {
+  key: string;
+  roomId: string;
+  filePath: string;
+  doc: Y.Doc;
+  seeded: boolean;
+  clients: Map<WebSocket, CollabPeer>;
+  cleanupTimer?: ReturnType<typeof setTimeout>;
+}
+
+const collabRooms = new Map<string, CollabRoom>();
+
+function getOrCreateCollabRoom(roomId: string, filePath: string): CollabRoom {
+  const key = `${roomId}::${filePath}`;
+  const existing = collabRooms.get(key);
+  if (existing) {
+    if (existing.cleanupTimer) {
+      clearTimeout(existing.cleanupTimer);
+      existing.cleanupTimer = undefined;
+    }
+    return existing;
+  }
+  const room: CollabRoom = {
+    key,
+    roomId,
+    filePath,
+    doc: new Y.Doc(),
+    seeded: false,
+    clients: new Map(),
+  };
+  collabRooms.set(key, room);
+  return room;
+}
+
+function broadcastPresence(room: CollabRoom) {
+  const peers = Array.from(room.clients.values());
+  const payload = JSON.stringify({
+    type: 'presence-list',
+    room: room.roomId,
+    file: room.filePath,
+    peers,
+  });
+  for (const client of room.clients.keys()) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(payload);
+    }
+  }
+}
+
+function broadcastYjsUpdate(room: CollabRoom, updateBase64: string, exclude?: WebSocket) {
+  const payload = JSON.stringify({
+    type: 'yjs-update',
+    room: room.roomId,
+    file: room.filePath,
+    update: updateBase64,
+  });
+  for (const client of room.clients.keys()) {
+    if (client !== exclude && client.readyState === WebSocket.OPEN) {
+      client.send(payload);
+    }
+  }
+}
+
 const app = express();
 app.use(express.json({ limit: '50mb' }));
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, hasApiKey: Boolean(process.env.GEMINI_API_KEY) });
+  let connectedPeers = 0;
+  for (const room of collabRooms.values()) {
+    connectedPeers += room.clients.size;
+  }
+  res.json({
+    ok: true,
+    hasApiKey: Boolean(process.env.GEMINI_API_KEY),
+    runtime: 'Gemini Interactions',
+    collabRooms: collabRooms.size,
+    connectedPeers,
+  });
 });
 
 app.post('/api/tokens/count', async (req, res) => {
@@ -604,6 +691,242 @@ app.post('/api/video/animate', async (req, res) => {
   }
 });
 
+// 4b. Studio Video Timeline Frame-by-Frame Renderer (gemini-omni-1.2-flash)
+app.post('/api/video/timeline/render', async (req, res) => {
+  const startedAt = Date.now();
+  try {
+    const ai = getAiClient();
+    const {
+      mode = 'text-to-video',
+      prompt,
+      cameraMotion = '',
+      transitionCue = '',
+      aspectRatio = '16:9',
+      durationSec = 6,
+      resolution = '720p',
+      startFrameBase64,
+      startFrameMime,
+      endFrameBase64,
+      endFrameMime,
+      previousInteractionId,
+    } = req.body ?? {};
+
+    if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+      return res.status(400).json({ error: 'A scene or motion prompt is required to render this clip.' });
+    }
+
+    const safeMode: 'text-to-video' | 'image-to-video' | 'interpolate' | 'extend' =
+      mode === 'image-to-video' || mode === 'interpolate' || mode === 'extend'
+        ? mode
+        : 'text-to-video';
+
+    const safeAspect = aspectRatio === '9:16' ? '9:16' : '16:9';
+    const allowedResolutions = new Set(['360p', '720p', '1080p', '4k']);
+    const safeResolution =
+      typeof resolution === 'string' && allowedResolutions.has(resolution) ? resolution : '720p';
+
+    const numericDur = Math.round(Number(durationSec) || 6);
+    const maxDur = safeMode === 'interpolate' || safeMode === 'extend' ? 10 : 15;
+    const clampedDur = Math.max(3, Math.min(maxDur, numericDur));
+    const safeDuration = `${clampedDur}s`;
+
+    const promptSegments = [prompt.trim()];
+    if (typeof cameraMotion === 'string' && cameraMotion.trim() && cameraMotion !== 'Static') {
+      promptSegments.push(`Camera movement: ${cameraMotion.trim()}.`);
+    }
+    if (typeof transitionCue === 'string' && transitionCue.trim()) {
+      promptSegments.push(`Transition pacing: ${transitionCue.trim()}.`);
+    }
+    const composedPrompt = promptSegments.join(' ');
+
+    const createParams: Record<string, unknown> = {
+      model: 'gemini-omni-1.2-flash',
+      background: false,
+      store: true,
+      stream: false,
+      response_format: {
+        type: 'video',
+        aspect_ratio: safeAspect,
+        duration: safeDuration,
+        resolution: safeResolution,
+      },
+    };
+
+    if (safeMode === 'extend') {
+      if (typeof previousInteractionId !== 'string' || !previousInteractionId.trim()) {
+        return res.status(400).json({
+          error:
+            'Extend mode requires a previously rendered clip interactionId. Render the preceding clip first or switch generation mode.',
+        });
+      }
+      createParams.previous_interaction_id = previousInteractionId.trim();
+      if (typeof startFrameBase64 === 'string' && startFrameBase64.trim()) {
+        createParams.input = [
+          {
+            type: 'image',
+            mime_type: typeof startFrameMime === 'string' && startFrameMime ? startFrameMime : 'image/png',
+            data: startFrameBase64.trim(),
+          },
+          {
+            type: 'text',
+            text: `Continue the scene seamlessly using this reference frame: ${composedPrompt}`,
+          },
+        ];
+      } else {
+        createParams.input = `Continue the scene seamlessly: ${composedPrompt}`;
+      }
+    } else if (safeMode === 'interpolate') {
+      if (
+        typeof startFrameBase64 !== 'string' ||
+        !startFrameBase64.trim() ||
+        typeof endFrameBase64 !== 'string' ||
+        !endFrameBase64.trim()
+      ) {
+        return res.status(400).json({
+          error:
+            '2-Frame Interpolation requires both a Start Keyframe and an End Keyframe image.',
+        });
+      }
+      createParams.input = [
+        {
+          type: 'image',
+          mime_type: typeof startFrameMime === 'string' && startFrameMime ? startFrameMime : 'image/png',
+          data: startFrameBase64.trim(),
+        },
+        {
+          type: 'image',
+          mime_type: typeof endFrameMime === 'string' && endFrameMime ? endFrameMime : 'image/png',
+          data: endFrameBase64.trim(),
+        },
+        {
+          type: 'text',
+          text: `Interpolate smoothly frame-by-frame from the first starting keyframe image to the second ending keyframe image. ${composedPrompt}`,
+        },
+      ];
+    } else if (safeMode === 'image-to-video') {
+      if (typeof startFrameBase64 !== 'string' || !startFrameBase64.trim()) {
+        return res.status(400).json({
+          error: 'Image-to-Video mode requires a Start Keyframe image.',
+        });
+      }
+      createParams.input = [
+        {
+          type: 'image',
+          mime_type: typeof startFrameMime === 'string' && startFrameMime ? startFrameMime : 'image/png',
+          data: startFrameBase64.trim(),
+        },
+        {
+          type: 'text',
+          text: composedPrompt,
+        },
+      ];
+    } else {
+      createParams.input = composedPrompt;
+    }
+
+    const interaction: any = await ai.interactions.create(createParams as any, {
+      timeout: 300000,
+    });
+
+    let videoPart = interaction?.output_video;
+    if (!videoPart && Array.isArray(interaction?.steps)) {
+      for (const step of interaction.steps) {
+        if (step?.type === 'model_output' && Array.isArray(step.content)) {
+          const found = step.content.find((c: any) => c?.type === 'video' && (c.data || c.uri));
+          if (found) {
+            videoPart = found;
+          }
+        }
+      }
+    }
+
+    if (!videoPart || (!videoPart.data && !videoPart.uri)) {
+      return res.status(502).json({
+        error:
+          'gemini-omni-1.2-flash completed without returning video output. Try refining the prompt or keyframes.',
+      });
+    }
+
+    const videoMime = videoPart.mime_type || 'video/mp4';
+    const videoDataUrl = videoPart.data
+      ? `data:${videoMime};base64,${videoPart.data}`
+      : videoPart.uri;
+
+    return res.json({
+      model: 'gemini-omni-1.2-flash',
+      mode: safeMode,
+      videoDataUrl,
+      mimeType: videoMime,
+      interactionId: interaction?.id,
+      aspectRatio: safeAspect,
+      duration: safeDuration,
+      durationSec: clampedDur,
+      resolution: safeResolution,
+      latencyMs: Date.now() - startedAt,
+      totalTokens: interaction?.usage?.total_tokens,
+    });
+  } catch (err) {
+    const formatted = formatGeminiError(err);
+    return res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 4c. Studio Timeline Keyframe Still Generator (gemini-3.1-flash-lite-image)
+app.post('/api/video/keyframe', async (req, res) => {
+  const startedAt = Date.now();
+  try {
+    const ai = getAiClient();
+    const { prompt, aspectRatio = '16:9' } = req.body ?? {};
+    if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+      return res.status(400).json({ error: 'A keyframe description prompt is required.' });
+    }
+    const safeAspect = aspectRatio === '9:16' ? '9:16' : '16:9';
+
+    const interaction: any = await ai.interactions.create({
+      model: 'gemini-3.1-flash-lite-image',
+      input: `Cinematic film still frame, clean composition, high detail, no text overlays: ${prompt.trim()}`,
+      response_modalities: ['image'],
+      store: false,
+      generation_config: {
+        image_config: {
+          aspect_ratio: safeAspect,
+        },
+      },
+    } as any);
+
+    let imagePart = interaction?.output_image;
+    if (!imagePart && Array.isArray(interaction?.steps)) {
+      for (const step of interaction.steps) {
+        if (step?.type === 'model_output' && Array.isArray(step.content)) {
+          const found = step.content.find((c: any) => c?.type === 'image' && c.data);
+          if (found) {
+            imagePart = found;
+          }
+        }
+      }
+    }
+
+    if (!imagePart || !imagePart.data) {
+      return res.status(502).json({
+        error: 'Keyframe image generator completed without returning image bytes.',
+      });
+    }
+
+    const mimeType = imagePart.mime_type || 'image/png';
+    return res.json({
+      model: 'gemini-3.1-flash-lite-image',
+      base64: imagePart.data,
+      mimeType,
+      dataUrl: `data:${mimeType};base64,${imagePart.data}`,
+      latencyMs: Date.now() - startedAt,
+      totalTokens: interaction?.usage?.total_tokens,
+    });
+  } catch (err) {
+    const formatted = formatGeminiError(err);
+    return res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
 // 5. Lab Side-by-Side Model Arena (parallel execution)
 app.post('/api/lab/arena', async (req, res) => {
   try {
@@ -825,8 +1148,145 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Kestrel server listening on http://0.0.0.0:${PORT}`);
+  const httpServer = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    try {
+      const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      if (url.pathname !== '/ws/collab') {
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  wss.on('connection', (ws, req) => {
+    const url = new URL(req.url || '/ws/collab', `http://${req.headers.host || 'localhost'}`);
+    const roomId = (url.searchParams.get('room') || 'main').slice(0, 64).trim() || 'main';
+    const filePath = (url.searchParams.get('file') || 'src/agent.ts').slice(0, 260).trim() || 'src/agent.ts';
+    const peerId =
+      (url.searchParams.get('peerId') || '').slice(0, 48).trim() ||
+      `peer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const peerName = (url.searchParams.get('name') || 'Collaborator').slice(0, 40).trim() || 'Collaborator';
+    const peerColor = (url.searchParams.get('color') || '#3B82F6').slice(0, 24).trim() || '#3B82F6';
+
+    const room = getOrCreateCollabRoom(roomId, filePath);
+    const peer: CollabPeer = {
+      peerId,
+      name: peerName,
+      color: peerColor,
+      line: 1,
+      col: 1,
+      selectionStart: 0,
+      selectionEnd: 0,
+      updatedAt: Date.now(),
+    };
+    room.clients.set(ws, peer);
+
+    // Send initial authoritative Yjs CRDT state + peer list
+    const stateUpdate = Buffer.from(Y.encodeStateAsUpdate(room.doc)).toString('base64');
+    ws.send(
+      JSON.stringify({
+        type: 'sync',
+        room: roomId,
+        file: filePath,
+        seeded: room.seeded,
+        update: stateUpdate,
+        peers: Array.from(room.clients.values()),
+      })
+    );
+    broadcastPresence(room);
+
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as {
+          type?: string;
+          content?: string;
+          update?: string;
+          name?: string;
+          color?: string;
+          line?: number;
+          col?: number;
+          selectionStart?: number;
+          selectionEnd?: number;
+        };
+
+        if (msg.type === 'seed' && typeof msg.content === 'string') {
+          if (!room.seeded && room.doc.getText('content').length === 0) {
+            room.seeded = true;
+            if (msg.content.length > 0) {
+              room.doc.transact(() => {
+                room.doc.getText('content').insert(0, msg.content!);
+              });
+            }
+            const fullUpdate = Buffer.from(Y.encodeStateAsUpdate(room.doc)).toString('base64');
+            broadcastYjsUpdate(room, fullUpdate);
+          }
+          return;
+        }
+
+        if (msg.type === 'yjs-update' && typeof msg.update === 'string') {
+          const binary = new Uint8Array(Buffer.from(msg.update, 'base64'));
+          Y.applyUpdate(room.doc, binary);
+          room.seeded = true;
+          broadcastYjsUpdate(room, msg.update, ws);
+          return;
+        }
+
+        if (msg.type === 'presence') {
+          const current = room.clients.get(ws);
+          if (current) {
+            if (typeof msg.name === 'string' && msg.name.trim()) {
+              current.name = msg.name.trim().slice(0, 40);
+            }
+            if (typeof msg.color === 'string' && msg.color.trim()) {
+              current.color = msg.color.trim().slice(0, 24);
+            }
+            if (typeof msg.line === 'number' && Number.isFinite(msg.line)) {
+              current.line = Math.max(1, Math.floor(msg.line));
+            }
+            if (typeof msg.col === 'number' && Number.isFinite(msg.col)) {
+              current.col = Math.max(1, Math.floor(msg.col));
+            }
+            if (typeof msg.selectionStart === 'number' && Number.isFinite(msg.selectionStart)) {
+              current.selectionStart = Math.max(0, Math.floor(msg.selectionStart));
+            }
+            if (typeof msg.selectionEnd === 'number' && Number.isFinite(msg.selectionEnd)) {
+              current.selectionEnd = Math.max(0, Math.floor(msg.selectionEnd));
+            }
+            current.updatedAt = Date.now();
+            broadcastPresence(room);
+          }
+        }
+      } catch {
+        // Ignore malformed client frames safely
+      }
+    });
+
+    const handleDisconnect = () => {
+      room.clients.delete(ws);
+      broadcastPresence(room);
+      if (room.clients.size === 0) {
+        room.cleanupTimer = setTimeout(() => {
+          if (room.clients.size === 0) {
+            room.doc.destroy();
+            collabRooms.delete(room.key);
+          }
+        }, 30 * 60 * 1000);
+      }
+    };
+
+    ws.on('close', handleDisconnect);
+    ws.on('error', handleDisconnect);
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Kestrel server listening on http://0.0.0.0:${PORT} (Yjs WS on /ws/collab)`);
   });
 }
 

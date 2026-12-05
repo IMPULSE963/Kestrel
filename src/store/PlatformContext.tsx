@@ -8,6 +8,8 @@ import {
   ExecutionTrace,
   GeminiModelId,
   GeminiTextModel,
+  ManagedAgentState,
+  ManagedAgentStatus,
   McpServerConfig,
   PillarId,
   PromptSchemaDraft,
@@ -16,6 +18,7 @@ import {
   TEXT_MODELS,
   TokenBudgetConfig,
   VideoGenerationJob,
+  VideoTimelineClip,
   WorkflowNode,
   WorkspaceFile,
 } from '../types';
@@ -41,7 +44,7 @@ import {
   TokenSegment,
 } from '../lib/tokens';
 
-export type StudioTabId = 'video' | 'schema' | 'workflow';
+export type StudioTabId = 'timeline' | 'video' | 'schema' | 'workflow';
 export type LabTabId = 'arena' | 'runner' | 'evals' | 'traces';
 
 export interface LiveContextUsage {
@@ -113,6 +116,51 @@ const DEFAULT_TASK_PLAN: TaskPlan = {
     },
   ],
 };
+
+const DEFAULT_TIMELINE_CLIPS: VideoTimelineClip[] = [
+  {
+    id: 'clip-shot-1',
+    title: 'Shot 01 · Establishing',
+    prompt:
+      'Cinematic wide shot of a sleek glass architecture studio at blue hour, warm desk lamps glowing inside while rain streaks softly across the window glass, subtle atmospheric mist.',
+    cameraMotion: 'Slow Dolly In',
+    mode: 'text-to-video',
+    durationSec: 6,
+    transitionOut: 'crossfade',
+    transitionDurationSec: 0.75,
+    filmstripFrames: [],
+    status: 'draft',
+    updatedAt: new Date().toISOString(),
+  },
+  {
+    id: 'clip-shot-2',
+    title: 'Shot 02 · Detail Motion',
+    prompt:
+      'Close-up tracking shot gliding over a brushed aluminum hardware prototype rotating slowly on a dark slate workbench, soft rim reflections shifting smoothly across bevelled edges.',
+    cameraMotion: 'Orbit Right',
+    mode: 'text-to-video',
+    durationSec: 5,
+    transitionOut: 'dip-to-black',
+    transitionDurationSec: 0.5,
+    filmstripFrames: [],
+    status: 'draft',
+    updatedAt: new Date().toISOString(),
+  },
+  {
+    id: 'clip-shot-3',
+    title: 'Shot 03 · Pull-Back Finale',
+    prompt:
+      'Continue the scene as the camera cranes smoothly upward and pulls back to reveal the entire illuminated engineering bay and skyline through the panoramic windows.',
+    cameraMotion: 'Crane Pull-Back',
+    mode: 'extend',
+    durationSec: 6,
+    transitionOut: 'cut',
+    transitionDurationSec: 0,
+    filmstripFrames: [],
+    status: 'draft',
+    updatedAt: new Date().toISOString(),
+  },
+];
 
 function loadInitialState(): PersistedState {
   try {
@@ -252,10 +300,12 @@ interface PlatformContextValue {
   deleteThread: (id: string) => void;
   updateThread: (id: string, updater: (thread: ChatThread) => ChatThread) => void;
 
-  // Session video jobs (stored in memory to keep localStorage fast & within quota)
+  // Session video jobs & timeline clips (stored in memory to keep localStorage fast & within quota)
   videoJobs: VideoGenerationJob[];
   addVideoJob: (job: VideoGenerationJob) => void;
   updateVideoJob: (id: string, patch: Partial<VideoGenerationJob>) => void;
+  timelineClips: VideoTimelineClip[];
+  setTimelineClips: React.Dispatch<React.SetStateAction<VideoTimelineClip[]>>;
 
   promptSchema: PromptSchemaDraft;
   setPromptSchema: React.Dispatch<React.SetStateAction<PromptSchemaDraft>>;
@@ -311,6 +361,10 @@ interface PlatformContextValue {
   activeLabExperiment: string;
   setActiveLabExperiment: (name: string) => void;
 
+  managedAgent: ManagedAgentState;
+  setManagedAgentActivity: (status: ManagedAgentStatus, detail?: string) => void;
+  checkManagedAgentHealth: () => Promise<void>;
+
   liveContextUsage: LiveContextUsage;
 
   exportPlatformSnapshot: () => string;
@@ -331,6 +385,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   const [threads, setThreads] = useState<ChatThread[]>(initial.threads);
   const [activeThreadId, setActiveThreadId] = useState<string>(initial.activeThreadId);
   const [videoJobs, setVideoJobs] = useState<VideoGenerationJob[]>([]);
+  const [timelineClips, setTimelineClips] = useState<VideoTimelineClip[]>(DEFAULT_TIMELINE_CLIPS);
   const [promptSchema, setPromptSchema] = useState<PromptSchemaDraft>(initial.promptSchema);
   const [workflowNodes, setWorkflowNodes] = useState<WorkflowNode[]>(initial.workflowNodes);
   const [arenaRuns, setArenaRuns] = useState<ArenaRun[]>(initial.arenaRuns);
@@ -347,14 +402,96 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   }, []);
   const [workspaceChatDraft, setWorkspaceChatDraft] = useState<string>('');
   const [workspaceAttachFile, setWorkspaceAttachFile] = useState<boolean>(true);
-  const [studioTab, setStudioTab] = useState<StudioTabId>('video');
+  const [studioTab, setStudioTab] = useState<StudioTabId>('timeline');
   const [studioVideoDraft, setStudioVideoDraft] = useState<string>('');
   const [studioHasImage, setStudioHasImage] = useState<boolean>(false);
   const [labTab, setLabTab] = useState<LabTabId>('arena');
   const [activeLabExperiment, setActiveLabExperiment] = useState<string>(
     'Parallel Model Comparison'
   );
+  const [managedAgent, setManagedAgent] = useState<ManagedAgentState>({
+    status: 'connecting',
+    detail: 'Connecting to remote managed agent...',
+    runtime: 'Gemini Interactions',
+  });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const setManagedAgentActivity = useCallback(
+    (status: ManagedAgentStatus, detail?: string) => {
+      setManagedAgent((prev) => ({
+        ...prev,
+        status,
+        detail:
+          detail ??
+          (status === 'idle'
+            ? 'Connected · Ready for requests'
+            : status === 'thinking'
+            ? 'Reasoning through request...'
+            : status === 'active'
+            ? 'Streaming agent response...'
+            : status === 'connecting'
+            ? 'Connecting to remote managed agent...'
+            : 'Remote managed agent unavailable'),
+      }));
+    },
+    []
+  );
+
+  const checkManagedAgentHealth = useCallback(async () => {
+    const started = performance.now();
+    setManagedAgent((prev) =>
+      prev.status === 'active' || prev.status === 'thinking'
+        ? prev
+        : {
+            ...prev,
+            status: 'connecting',
+            detail: 'Checking remote managed agent health...',
+          }
+    );
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store' });
+      const latencyMs = Math.max(1, Math.round(performance.now() - started));
+      if (!res.ok) {
+        throw new Error(`Health endpoint returned ${res.status}`);
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        hasApiKey?: boolean;
+        runtime?: string;
+      };
+      const hasApiKey = Boolean(data.hasApiKey);
+      setManagedAgent((prev) => {
+        const isBusy = prev.status === 'active' || prev.status === 'thinking';
+        return {
+          status: !hasApiKey ? 'offline' : isBusy ? prev.status : 'idle',
+          detail: !hasApiKey
+            ? 'GEMINI_API_KEY missing in environment'
+            : isBusy
+            ? prev.detail
+            : 'Connected · Ready for requests',
+          runtime: data.runtime || 'Gemini Interactions',
+          hasApiKey,
+          latencyMs,
+          lastCheckedAt: new Date().toISOString(),
+        };
+      });
+    } catch {
+      setManagedAgent((prev) => ({
+        ...prev,
+        status: 'offline',
+        detail: 'Unable to reach remote agent server',
+        lastCheckedAt: new Date().toISOString(),
+      }));
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkManagedAgentHealth();
+    const interval = window.setInterval(() => {
+      void checkManagedAgentHealth();
+    }, 45000);
+    return () => window.clearInterval(interval);
+  }, [checkManagedAgentHealth]);
 
   const pushToast = useCallback(
     (message: string, tone: 'info' | 'success' | 'error' = 'info') => {
@@ -734,6 +871,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     setEvalCases(DEFAULT_EVAL_CASES);
     setTraces([]);
     setVideoJobs([]);
+    setTimelineClips(DEFAULT_TIMELINE_CLIPS);
     setQuickAskModel(DEFAULT_QUICK_ASK_MODEL);
     setTaskPlan(DEFAULT_TASK_PLAN);
     setTokenBudgetConfig(DEFAULT_TOKEN_BUDGET_CONFIG);
@@ -751,7 +889,48 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     let lastReportedApiTokens: number | undefined;
 
     if (activePillar === 'studio') {
-      if (studioTab === 'video') {
+      if (studioTab === 'timeline') {
+        scopeLabel = 'Studio · Video Timeline';
+        model = 'gemini-omni-1.2-flash';
+        const keyframeCount = timelineClips.reduce(
+          (sum, c) => sum + (c.startFrame ? 1 : 0) + (c.endFrame ? 1 : 0),
+          0
+        );
+        const clipPromptsText = timelineClips
+          .map((c) => `${c.title}: ${c.prompt} (${c.cameraMotion}, ${c.durationSec}s)`)
+          .join('\n');
+        const renderedCount = timelineClips.filter((c) => c.status === 'ready').length;
+        segments = [
+          {
+            id: 'timeline-keyframes',
+            label: 'Keyframe Images',
+            tokens: keyframeCount * 258,
+            colorClass: 'bg-sky-500',
+            dotColorClass: 'bg-sky-400',
+            detail: `${keyframeCount} keyframe${keyframeCount === 1 ? '' : 's'} attached`,
+          },
+          {
+            id: 'timeline-prompts',
+            label: 'Clip Prompts & Motion',
+            tokens: estimateTokens(clipPromptsText),
+            colorClass: 'bg-[#3B82F6]',
+            dotColorClass: 'bg-[#60A5FA]',
+            detail: `${timelineClips.length} timeline clip${timelineClips.length === 1 ? '' : 's'}`,
+          },
+          {
+            id: 'timeline-chain',
+            label: 'Rendered Omni Clips',
+            tokens: renderedCount * 128,
+            colorClass: 'bg-indigo-400',
+            dotColorClass: 'bg-indigo-400',
+            detail: `${renderedCount} / ${timelineClips.length} clips rendered`,
+          },
+        ];
+        rawContext = clipPromptsText;
+        lastReportedApiTokens = [...timelineClips]
+          .reverse()
+          .find((c) => typeof c.totalTokens === 'number')?.totalTokens;
+      } else if (studioTab === 'video') {
         scopeLabel = 'Studio · Video';
         model = 'gemini-omni-1.2-flash';
         const priorChainText = videoJobs.map((j) => j.prompt).join('\n');
@@ -927,6 +1106,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     workspaceAttachFile,
     workspaceChatDraft,
     videoJobs,
+    timelineClips,
     studioHasImage,
     studioVideoDraft,
     promptSchema,
@@ -1018,6 +1198,8 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         videoJobs,
         addVideoJob,
         updateVideoJob,
+        timelineClips,
+        setTimelineClips,
         promptSchema,
         setPromptSchema,
         workflowNodes,
@@ -1056,6 +1238,9 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         setLabTab,
         activeLabExperiment,
         setActiveLabExperiment,
+        managedAgent,
+        setManagedAgentActivity,
+        checkManagedAgentHealth,
         liveContextUsage,
         exportPlatformSnapshot,
         resetPlatformState,

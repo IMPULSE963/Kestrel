@@ -8,10 +8,11 @@ import { SettingsView } from './components/settings/SettingsView';
 import { TokenCounter } from './components/shared/TokenCounter';
 import { getModelShortLabel, ModelDropdown } from './components/shared/ModelDropdown';
 import { Breadcrumbs } from './components/shared/Breadcrumbs';
+import { AgentStatusIndicator } from './components/shared/AgentStatusIndicator';
 import { GeminiTextModel, PillarId } from './types';
 
 function QuickAskModal({ onClose }: { onClose: () => void }) {
-  const { activeFile, quickAskModel, recordTrace } = usePlatform();
+  const { activeFile, quickAskModel, recordTrace, setManagedAgentActivity } = usePlatform();
   const [prompt, setPrompt] = useState('');
   const [includeFile, setIncludeFile] = useState(true);
   const [loading, setLoading] = useState(false);
@@ -28,6 +29,7 @@ function QuickAskModal({ onClose }: { onClose: () => void }) {
     if (!prompt.trim() || loading) return;
     setLoading(true);
     setError(null);
+    setManagedAgentActivity('thinking', `Running Quick Ask (${quickAskModel})...`);
 
     try {
       const selectedModel = quickAskModel;
@@ -69,6 +71,7 @@ function QuickAskModal({ onClose }: { onClose: () => void }) {
       setError(err instanceof Error ? err.message : 'Request failed.');
     } finally {
       setLoading(false);
+      setManagedAgentActivity('idle');
     }
   };
 
@@ -212,8 +215,9 @@ function PlatformShell() {
           })}
         </nav>
 
-        {/* Zone 3: Persistent Header TokenCounter, Model Selector & Primary Action */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        {/* Zone 3: Persistent Header Agent Status, TokenCounter, Model Selector & Primary Action */}
+        <div className="flex items-center gap-2 shrink-0">
+          <AgentStatusIndicator />
           <TokenCounter />
           <ModelDropdown variant="header" align="right" />
           <button

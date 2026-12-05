@@ -12,8 +12,11 @@ import {
   Loader2,
   Pencil,
   Play,
+  PlayCircle,
   Plus,
+  RotateCcw,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -22,7 +25,10 @@ import { TaskStep, TaskStepStatus } from '../../types';
 
 interface TaskPlannerProps {
   activeRunningStepId: string | null;
+  autoRunActive?: boolean;
   onRunStepWithAgent: (step: TaskStep) => void;
+  onRunAllPending?: () => void;
+  onStopAutoRun?: () => void;
   onOpenFileByPath: (path: string) => void;
 }
 
@@ -56,7 +62,10 @@ const STATUS_META: Record<
 
 export function TaskPlanner({
   activeRunningStepId,
+  autoRunActive = false,
   onRunStepWithAgent,
+  onRunAllPending,
+  onStopAutoRun,
   onOpenFileByPath,
 }: TaskPlannerProps) {
   const {
@@ -65,8 +74,10 @@ export function TaskPlanner({
     setTaskPlan,
     updateTaskStepStatus,
     quickAskModel,
+    managedAgent,
     recordTrace,
     pushToast,
+    setManagedAgentActivity,
   } = usePlatform();
 
   const [goalInput, setGoalInput] = useState(taskPlan.goal);
@@ -125,6 +136,7 @@ export function TaskPlanner({
 
     setPlanning(true);
     setPlanError(null);
+    setManagedAgentActivity('thinking', `Breaking down task plan (${quickAskModel})...`);
 
     try {
       const workspaceFileList = files.map((f) => `${f.path} (${f.language})`).join('\n');
@@ -204,6 +216,7 @@ export function TaskPlanner({
       });
     } finally {
       setPlanning(false);
+      setManagedAgentActivity('idle');
     }
   };
 
@@ -293,6 +306,22 @@ export function TaskPlanner({
       steps: prev.steps.filter((s) => s.status !== 'completed'),
       updatedAt: new Date().toISOString(),
     }));
+  };
+
+  const handleResetAllStatuses = () => {
+    if (activeRunningStepId) return;
+    const now = new Date().toISOString();
+    setTaskPlan((prev) => ({
+      ...prev,
+      updatedAt: now,
+      steps: prev.steps.map((s) => ({
+        ...s,
+        status: 'pending',
+        agentNote: undefined,
+        updatedAt: now,
+      })),
+    }));
+    pushToast('Reset all sub-tasks to pending', 'info');
   };
 
   const renderStatusIcon = (step: TaskStep) => {
@@ -395,13 +424,23 @@ export function TaskPlanner({
           </div>
         </div>
 
-        <div className="h-1.5 w-full rounded-full bg-[#0B0D11] border border-[#242A35] overflow-hidden">
-          <div
-            className={`h-full transition-all duration-300 ${
-              counts.pct === 100 && counts.total > 0 ? 'bg-emerald-500' : 'bg-[#3B82F6]'
-            }`}
-            style={{ width: `${counts.pct}%` }}
-          />
+        <div className="h-1.5 w-full rounded-full bg-[#0B0D11] border border-[#242A35] overflow-hidden flex">
+          {counts.total > 0 && (
+            <>
+              <div
+                className="h-full bg-emerald-500 transition-all duration-300"
+                style={{ width: `${(counts.completed / counts.total) * 100}%` }}
+              />
+              <div
+                className="h-full bg-[#3B82F6] transition-all duration-300"
+                style={{ width: `${(counts.inProgress / counts.total) * 100}%` }}
+              />
+              <div
+                className="h-full bg-red-500 transition-all duration-300"
+                style={{ width: `${(counts.blocked / counts.total) * 100}%` }}
+              />
+            </>
+          )}
         </div>
 
         <div className="flex items-center justify-between gap-1.5">
@@ -418,37 +457,73 @@ export function TaskPlanner({
             <option value="blocked">Blocked ({counts.blocked})</option>
           </select>
 
-          <div className="flex items-center gap-1.5">
-            {counts.completed > 0 && (
+          <div className="flex items-center gap-1">
+            {counts.completed > 0 && !activeRunningStepId && (
               <button
                 type="button"
                 onClick={handleClearCompleted}
                 title="Remove completed sub-tasks"
-                className="px-2 py-1 rounded border border-[#242A35] bg-[#181C24] hover:border-[#333C4B] text-[11px] text-[#94A3B8] hover:text-[#F1F5F9] transition-colors whitespace-nowrap cursor-pointer"
+                className="px-1.5 py-1 rounded border border-[#242A35] bg-[#181C24] hover:border-[#333C4B] text-[11px] text-[#94A3B8] hover:text-[#F1F5F9] transition-colors whitespace-nowrap cursor-pointer"
               >
                 Prune
               </button>
             )}
-            <button
-              type="button"
-              disabled={!nextPendingStep || Boolean(activeRunningStepId)}
-              onClick={() => {
-                if (nextPendingStep) onRunStepWithAgent(nextPendingStep);
-              }}
-              title={
-                nextPendingStep
-                  ? `Run next pending step: ${nextPendingStep.title}`
-                  : 'No pending steps left'
-              }
-              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#181C24] border border-[#3B82F6]/50 hover:bg-[#3B82F6]/20 disabled:opacity-40 disabled:cursor-not-allowed text-[11px] font-medium text-[#93C5FD] transition-colors whitespace-nowrap cursor-pointer"
-            >
-              {activeRunningStepId ? (
-                <Loader2 className="w-3 h-3 animate-spin" />
-              ) : (
-                <Play className="w-3 h-3" />
-              )}
-              <span>Run Next</span>
-            </button>
+            {(counts.completed > 0 || counts.blocked > 0) && !activeRunningStepId && (
+              <button
+                type="button"
+                onClick={handleResetAllStatuses}
+                title="Reset all sub-tasks back to pending"
+                className="p-1 rounded border border-[#242A35] bg-[#181C24] hover:border-[#333C4B] text-[#94A3B8] hover:text-[#F1F5F9] transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+              </button>
+            )}
+            {autoRunActive && onStopAutoRun ? (
+              <button
+                type="button"
+                onClick={onStopAutoRun}
+                title="Stop after current sub-task completes"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-red-950/50 border border-red-800/60 hover:bg-red-950/80 text-[11px] font-medium text-red-200 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Square className="w-3 h-3" />
+                <span>Stop</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={!nextPendingStep || Boolean(activeRunningStepId)}
+                  onClick={() => {
+                    if (nextPendingStep) onRunStepWithAgent(nextPendingStep);
+                  }}
+                  title={
+                    nextPendingStep
+                      ? `Run next pending step: ${nextPendingStep.title}`
+                      : 'No pending steps left'
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#181C24] border border-[#242A35] hover:border-[#3B82F6]/60 disabled:opacity-40 disabled:cursor-not-allowed text-[11px] font-medium text-[#CBD5E1] hover:text-[#F1F5F9] transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Play className="w-3 h-3 text-[#60A5FA]" />
+                  <span>Next</span>
+                </button>
+                {onRunAllPending && (
+                  <button
+                    type="button"
+                    disabled={!nextPendingStep || Boolean(activeRunningStepId)}
+                    onClick={onRunAllPending}
+                    title={`Sequentially execute all ${counts.pending} pending sub-tasks with the agent`}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#181C24] border border-[#3B82F6]/50 hover:bg-[#3B82F6]/20 disabled:opacity-40 disabled:cursor-not-allowed text-[11px] font-medium text-[#93C5FD] transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    {activeRunningStepId ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <PlayCircle className="w-3 h-3" />
+                    )}
+                    <span>Run All</span>
+                  </button>
+                )}
+              </>
+            )}
           </div>
         </div>
       </div>
@@ -630,7 +705,16 @@ export function TaskPlanner({
                       </div>
                     )}
 
-                    {step.agentNote && (
+                    {isRunning && (
+                      <div className="ml-5 px-2 py-1.5 rounded bg-[#3B82F6]/10 border border-[#3B82F6]/40 flex items-center gap-1.5 text-[11px] text-[#93C5FD]">
+                        <Loader2 className="w-3 h-3 animate-spin shrink-0 text-[#3B82F6]" />
+                        <span className="truncate">
+                          Agent {managedAgent.status}: {managedAgent.detail}
+                        </span>
+                      </div>
+                    )}
+
+                    {step.agentNote && !isRunning && (
                       <div className="ml-5 px-2 py-1.5 rounded bg-[#12151B] border border-[#242A35] text-[11px] text-[#CBD5E1] leading-snug">
                         <span className="text-[10px] font-mono uppercase tracking-wider text-[#64748B] block mb-0.5">
                           Agent Result
