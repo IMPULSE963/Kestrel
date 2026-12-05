@@ -1,0 +1,6 @@
+{
+  "name": "Kestrel — AI Coding Agent Platform",
+  "description": "Unified AI coding agent Workspace, multimodal Studio with Omni Flash image-to-video animation, and benchmarking Lab powered by the Gemini Interactions API.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
