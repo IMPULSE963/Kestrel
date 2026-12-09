@@ -107,6 +107,47 @@ export interface ManagedAgentState {
   lastCheckedAt?: string;
 }
 
+export type TestCaseStatus = 'idle' | 'running' | 'passed' | 'failed' | 'skipped';
+
+export interface WorkspaceTestCaseResult {
+  id: string;
+  suiteId: string;
+  suitePath: string;
+  title: string;
+  fullName: string;
+  status: TestCaseStatus;
+  durationMs?: number;
+  error?: string;
+}
+
+export interface WorkspaceTestSuite {
+  id: string;
+  name: string;
+  filePath: string;
+  kind: 'unit' | 'integrity';
+  status: TestCaseStatus;
+  durationMs?: number;
+  passedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  tests: WorkspaceTestCaseResult[];
+  logs: Array<{ level: 'info' | 'warn' | 'error'; text: string }>;
+}
+
+export interface WorkspaceTestRunSummary {
+  runId: string;
+  totalSuites: number;
+  totalTests: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  durationMs: number;
+  status: 'idle' | 'running' | 'passed' | 'failed';
+  activeTestName?: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
 export interface AgentSkill {
   id: string;
   name: string;

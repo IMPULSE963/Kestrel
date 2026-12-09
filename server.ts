@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
 import * as Y from 'yjs';
+import { runWorkspaceTestSuites } from './serverTestRunner';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1127,6 +1128,64 @@ app.post('/api/lab/eval', async (req, res) => {
   } catch (err) {
     const formatted = formatGeminiError(err);
     return res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 7. Workspace Real-Time Test Suite Runner (SSE)
+app.post('/api/workspace/tests/run', async (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  let aborted = false;
+  req.on('close', () => {
+    aborted = true;
+  });
+
+  try {
+    const {
+      files,
+      targetSuitePaths,
+      includeIntegritySuite = true,
+      filterPattern = '',
+    } = req.body ?? {};
+
+    if (!Array.isArray(files)) {
+      res.write(
+        `data: ${JSON.stringify({ type: 'error', message: 'Workspace files array is required.' })}\n\n`
+      );
+      res.end();
+      return;
+    }
+
+    await runWorkspaceTestSuites(
+      {
+        files,
+        targetSuitePaths: Array.isArray(targetSuitePaths) ? targetSuitePaths : undefined,
+        includeIntegritySuite: Boolean(includeIntegritySuite),
+        filterPattern: typeof filterPattern === 'string' ? filterPattern : '',
+      },
+      (event) => {
+        if (!aborted) {
+          res.write(`data: ${JSON.stringify(event)}\n\n`);
+        }
+      },
+      () => aborted
+    );
+    if (!aborted) {
+      res.end();
+    }
+  } catch (err) {
+    if (!aborted) {
+      res.write(
+        `data: ${JSON.stringify({
+          type: 'error',
+          message: err instanceof Error ? err.message : 'Test runner execution failed.',
+        })}\n\n`
+      );
+      res.end();
+    }
   }
 });
 

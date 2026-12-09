@@ -72,6 +72,35 @@ export async function runArchitectureReview(sourceCode: string): Promise<CodeAud
 `,
   },
   {
+    id: 'file-agent-test-ts',
+    path: 'src/agent.test.ts',
+    language: 'typescript',
+    updatedAt: nowIso(),
+    content: `import reviewSchema from '../schemas/review.schema.json';
+import workspaceConfig from '../workspace.config.json';
+
+describe('src/agent.ts module & contracts', () => {
+  it('exports runArchitectureReview function', async () => {
+    const agentModule = await import('./agent');
+    expect(typeof agentModule.runArchitectureReview).toBe('function');
+  });
+
+  it('defines a valid structured output review schema', () => {
+    expect(reviewSchema.type).toBe('object');
+    expect(reviewSchema.required).toContain('impactSummary');
+    expect(reviewSchema.required).toContain('actionItems');
+    expect(Object.keys(reviewSchema.properties).length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('configures modern @google/genai Interactions runtime', () => {
+    expect(workspaceConfig.agent.sdk).toBe('@google/genai');
+    expect(workspaceConfig.agent.interaction_mode).toBe('interactions');
+    expect(workspaceConfig.agent.skills).toContain('gemini-api-dev');
+  });
+});
+`,
+  },
+  {
     id: 'file-legacy-sample',
     path: 'src/legacy-migration.ts',
     language: 'typescript',

@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -30,13 +30,27 @@ import { FilesystemNavigator } from './FilesystemNavigator';
 import { GitHistoryView } from './GitHistoryView';
 import { GitCommitModal } from './GitCommitModal';
 import { TaskPlanner } from './TaskPlanner';
+import { TestRunner } from './TestRunner';
 import { WorkspaceSettingsModal } from './WorkspaceSettingsModal';
 import { CollaborativeBar } from './CollaborativeBar';
 import { WorkspaceBreadcrumbs } from './WorkspaceBreadcrumbs';
-import { TaskStep } from '../../types';
+import {
+  TaskStep,
+  WorkspaceTestCaseResult,
+  WorkspaceTestRunSummary,
+  WorkspaceTestSuite,
+} from '../../types';
 
-type LeftTab = 'files' | 'tasks' | 'checkpoints' | 'skills';
+type LeftTab = 'files' | 'tasks' | 'tests' | 'checkpoints' | 'skills';
 type EditorMode = 'code' | 'diff' | 'history';
+
+function isWorkspaceTestPath(filePath: string): boolean {
+  const norm = filePath.replace(/\\/g, '/').toLowerCase();
+  return (
+    /\.(test|spec)\.(ts|tsx|js|mjs|cjs)$/.test(norm) ||
+    (/^tests?\/.+\.(ts|tsx|js|mjs|cjs)$/.test(norm) && !norm.endsWith('.d.ts'))
+  );
+}
 
 interface QuickProposal {
   action: string;
@@ -184,6 +198,390 @@ export function WorkspaceView() {
     () => taskPlan.steps.filter((s) => s.status === 'completed').length,
     [taskPlan.steps]
   );
+
+  // Real-time Workspace Test Runner state
+  const [suiteResultsById, setSuiteResultsById] = useState<Record<string, WorkspaceTestSuite>>({});
+  const [testRunSummary, setTestRunSummary] = useState<WorkspaceTestRunSummary>({
+    runId: '',
+    totalSuites: 0,
+    totalTests: 0,
+    passed: 0,
+    failed: 0,
+    skipped: 0,
+    durationMs: 0,
+    status: 'idle',
+  });
+  const [runningTests, setRunningTests] = useState(false);
+  const [watchTestsOnEdit, setWatchTestsOnEdit] = useState(false);
+  const [includeIntegritySuite, setIncludeIntegritySuite] = useState(true);
+  const testAbortRef = useRef<AbortController | null>(null);
+
+  const testSuites = useMemo<WorkspaceTestSuite[]>(() => {
+    const unitFiles = files
+      .filter((f) => isWorkspaceTestPath(f.path))
+      .sort((a, b) => a.path.localeCompare(b.path));
+
+    const list: WorkspaceTestSuite[] = unitFiles.map((f) => {
+      const id = `suite:${f.path}`;
+      const existing = suiteResultsById[id];
+      if (existing) return existing;
+      return {
+        id,
+        name: f.path.split('/').pop() || f.path,
+        filePath: f.path,
+        kind: 'unit',
+        status: 'idle',
+        passedCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        tests: [],
+        logs: [],
+      };
+    });
+
+    if (includeIntegritySuite) {
+      const integrityId = 'suite:__integrity__';
+      list.push(
+        suiteResultsById[integrityId] || {
+          id: integrityId,
+          name: 'Workspace Integrity & SDK Compliance',
+          filePath: '__integrity__',
+          kind: 'integrity',
+          status: 'idle',
+          passedCount: 0,
+          failedCount: 0,
+          skippedCount: 0,
+          tests: [],
+          logs: [],
+        }
+      );
+    }
+
+    return list;
+  }, [files, suiteResultsById, includeIntegritySuite]);
+
+  const handleStopTests = useCallback(() => {
+    if (testAbortRef.current) {
+      testAbortRef.current.abort();
+      testAbortRef.current = null;
+    }
+    setRunningTests(false);
+    setManagedAgentActivity('idle');
+    setTestRunSummary((prev) =>
+      prev.status === 'running'
+        ? {
+            ...prev,
+            status: prev.failed > 0 ? 'failed' : 'idle',
+            activeTestName: undefined,
+          }
+        : prev
+    );
+  }, [setManagedAgentActivity]);
+
+  const handleRunTestSuites = useCallback(
+    async (targetSuitePaths?: string[], filterPattern?: string) => {
+      if (runningTests) return;
+
+      const controller = new AbortController();
+      testAbortRef.current = controller;
+      setRunningTests(true);
+      setManagedAgentActivity('active', 'Executing workspace test suites in real-time');
+
+      const startedIso = new Date().toISOString();
+      const targetSet =
+        targetSuitePaths && targetSuitePaths.length > 0 ? new Set(targetSuitePaths) : null;
+
+      // Reset targeted suites immediately so live progress starts crisp
+      setSuiteResultsById((prev) => {
+        const next = { ...prev };
+        for (const s of testSuites) {
+          if (!targetSet || targetSet.has(s.filePath)) {
+            next[s.id] = {
+              ...s,
+              status: 'running',
+              durationMs: undefined,
+              passedCount: 0,
+              failedCount: 0,
+              skippedCount: 0,
+              tests: [],
+              logs: [],
+            };
+          }
+        }
+        return next;
+      });
+
+      setTestRunSummary({
+        runId: `run-${Date.now()}`,
+        totalSuites: targetSet ? targetSet.size : testSuites.length,
+        totalTests: 0,
+        passed: 0,
+        failed: 0,
+        skipped: 0,
+        durationMs: 0,
+        status: 'running',
+        activeTestName: 'Compiling workspace modules...',
+        startedAt: startedIso,
+      });
+
+      try {
+        const res = await fetch('/api/workspace/tests/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            files: files.map((f) => ({ path: f.path, content: f.content, language: f.language })),
+            targetSuitePaths,
+            includeIntegritySuite,
+            filterPattern,
+          }),
+        });
+
+        if (!res.ok || !res.body) {
+          throw new Error(`Test runner endpoint returned ${res.status}`);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() || '';
+
+          for (const frame of frames) {
+            const line = frame
+              .split('\n')
+              .find((l) => l.startsWith('data:'));
+            if (!line) continue;
+            const rawJson = line.slice(5).trim();
+            if (!rawJson) continue;
+
+            let evt: any;
+            try {
+              evt = JSON.parse(rawJson);
+            } catch {
+              continue;
+            }
+
+            if (evt.type === 'suite-start') {
+              setSuiteResultsById((prev) => ({
+                ...prev,
+                [evt.suiteId]: {
+                  id: evt.suiteId,
+                  name: evt.name,
+                  filePath: evt.filePath,
+                  kind: evt.kind,
+                  status: 'running',
+                  passedCount: 0,
+                  failedCount: 0,
+                  skippedCount: 0,
+                  tests: [],
+                  logs: [],
+                },
+              }));
+            } else if (evt.type === 'test-start') {
+              setTestRunSummary((prev) => ({
+                ...prev,
+                totalTests: prev.totalTests + 1,
+                activeTestName: evt.fullName || evt.title,
+              }));
+              setSuiteResultsById((prev) => {
+                const suite = prev[evt.suiteId];
+                if (!suite) return prev;
+                const nextCase: WorkspaceTestCaseResult = {
+                  id: evt.testId,
+                  suiteId: evt.suiteId,
+                  suitePath: suite.filePath,
+                  title: evt.title,
+                  fullName: evt.fullName,
+                  status: 'running',
+                };
+                return {
+                  ...prev,
+                  [evt.suiteId]: {
+                    ...suite,
+                    tests: [...suite.tests, nextCase],
+                  },
+                };
+              });
+            } else if (evt.type === 'test-result') {
+              setTestRunSummary((prev) => ({
+                ...prev,
+                passed: prev.passed + (evt.status === 'passed' ? 1 : 0),
+                failed: prev.failed + (evt.status === 'failed' ? 1 : 0),
+                skipped: prev.skipped + (evt.status === 'skipped' ? 1 : 0),
+              }));
+              setSuiteResultsById((prev) => {
+                const suite = prev[evt.suiteId];
+                if (!suite) return prev;
+                const updatedTests = suite.tests.map((t) =>
+                  t.id === evt.testId
+                    ? {
+                        ...t,
+                        status: evt.status,
+                        durationMs: evt.durationMs,
+                        error: evt.error,
+                      }
+                    : t
+                );
+                return {
+                  ...prev,
+                  [evt.suiteId]: {
+                    ...suite,
+                    passedCount: updatedTests.filter((t) => t.status === 'passed').length,
+                    failedCount: updatedTests.filter((t) => t.status === 'failed').length,
+                    skippedCount: updatedTests.filter((t) => t.status === 'skipped').length,
+                    tests: updatedTests,
+                  },
+                };
+              });
+            } else if (evt.type === 'log') {
+              setSuiteResultsById((prev) => {
+                const suite = prev[evt.suiteId];
+                if (!suite) return prev;
+                return {
+                  ...prev,
+                  [evt.suiteId]: {
+                    ...suite,
+                    logs: [...suite.logs.slice(-49), { level: evt.level || 'info', text: evt.text }],
+                  },
+                };
+              });
+            } else if (evt.type === 'suite-complete') {
+              setSuiteResultsById((prev) => {
+                const suite = prev[evt.suiteId];
+                if (!suite) return prev;
+                return {
+                  ...prev,
+                  [evt.suiteId]: {
+                    ...suite,
+                    status: evt.status,
+                    durationMs: evt.durationMs,
+                    passedCount: evt.passedCount,
+                    failedCount: evt.failedCount,
+                    skippedCount: evt.skippedCount,
+                  },
+                };
+              });
+            } else if (evt.type === 'run-complete') {
+              setTestRunSummary({
+                runId: evt.runId,
+                totalSuites: testSuites.length,
+                totalTests: evt.totalTests,
+                passed: evt.passed,
+                failed: evt.failed,
+                skipped: evt.skipped,
+                durationMs: evt.durationMs,
+                status: evt.status,
+                startedAt: startedIso,
+                finishedAt: new Date().toISOString(),
+              });
+              recordTrace({
+                pillar: 'workspace',
+                action: 'Workspace Test Suite Run',
+                model: quickAskModel,
+                latencyMs: evt.durationMs || 0,
+                status: evt.failed > 0 ? 'error' : 'ok',
+                requestSummary: `${targetSet ? targetSuitePaths?.join(', ') : 'All suites'}`,
+                responseSummary: `${evt.passed} passed, ${evt.failed} failed, ${evt.skipped} skipped (${evt.durationMs}ms)`,
+                error: evt.failed > 0 ? `${evt.failed} test failure(s)` : undefined,
+              });
+            } else if (evt.type === 'error') {
+              throw new Error(evt.message || 'Test runner stream failed.');
+            }
+          }
+        }
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          const msg = err instanceof Error ? err.message : 'Test execution failed.';
+          pushToast(msg, 'error');
+          setTestRunSummary((prev) => ({
+            ...prev,
+            status: 'failed',
+            activeTestName: undefined,
+          }));
+        }
+      } finally {
+        testAbortRef.current = null;
+        setRunningTests(false);
+        setManagedAgentActivity('idle');
+      }
+    },
+    [
+      runningTests,
+      files,
+      includeIntegritySuite,
+      testSuites,
+      quickAskModel,
+      recordTrace,
+      pushToast,
+      setManagedAgentActivity,
+    ]
+  );
+
+  // Real-time Watch Mode: re-run tests automatically (debounced) when workspace code changes
+  const watchMountedRef = useRef(false);
+  useEffect(() => {
+    if (!watchTestsOnEdit) {
+      watchMountedRef.current = false;
+      return;
+    }
+    if (!watchMountedRef.current) {
+      watchMountedRef.current = true;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (!runningTests) {
+        void handleRunTestSuites();
+      }
+    }, 750);
+    return () => window.clearTimeout(timer);
+    // Intentionally watch file content snapshots without re-triggering on run state changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watchTestsOnEdit, files]);
+
+  const handleCreateTestFile = (filePath: string) => {
+    const existing = files.find((f) => f.path === filePath);
+    if (existing) {
+      setActiveFileId(existing.id);
+      setEditorMode('code');
+      pushToast(`Opened existing ${filePath}`, 'info');
+      return;
+    }
+    const starter = `describe('${filePath}', () => {\n  it('passes baseline assertion', () => {\n    expect(1 + 1).toBe(2);\n  });\n});\n`;
+    createFile(filePath, starter);
+    setEditorMode('code');
+    pushToast(`Created test suite ${filePath}`, 'success');
+  };
+
+  const handleFixTestFailureWithAgent = (
+    suite: WorkspaceTestSuite,
+    testCase: WorkspaceTestCaseResult
+  ) => {
+    if (suite.kind === 'unit') {
+      const target = files.find((f) => f.path === suite.filePath);
+      if (target) {
+        setActiveFileId(target.id);
+        setEditorMode('code');
+      }
+    }
+    setQueuedTask({
+      runId: `fix-test-${Date.now()}`,
+      stepId: testCase.id,
+      title: `Fix test: ${testCase.title}`,
+      targetFilePath: suite.kind === 'unit' ? suite.filePath : activeFile.path,
+      prompt: [
+        `Fix the failing test in ${suite.kind === 'unit' ? suite.filePath : 'workspace checks'}:`,
+        `Test: ${testCase.fullName}`,
+        `Error: ${testCase.error || 'Assertion failed'}`,
+        'Explain the root cause and provide the corrected implementation.',
+      ].join('\n'),
+    });
+  };
 
   const handleRunStepWithAgent = (step: TaskStep, force = false) => {
     if (runningTaskStepId && !force) return;
@@ -558,16 +956,16 @@ export function WorkspaceView() {
         }}
       />
 
-      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[284px_minmax(0,1fr)_400px] bg-[#0B0D11] overflow-hidden">
-        {/* LEFT RAIL: Files / Tasks / Checkpoints / Skills & MCP */}
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[308px_minmax(0,1fr)_400px] bg-[#0B0D11] overflow-hidden">
+        {/* LEFT RAIL: Files / Tasks / Tests / Checkpoints / Skills & MCP */}
         <aside className="flex flex-col bg-[#12151B] border-r border-[#242A35] min-h-0 overflow-hidden">
         {/* Segmented Tabs */}
         <div className="p-2 border-b border-[#242A35]">
-          <div className="grid grid-cols-4 gap-1 p-0.5 rounded-md bg-[#0B0D11] border border-[#242A35]">
+          <div className="grid grid-cols-5 gap-0.5 p-0.5 rounded-md bg-[#0B0D11] border border-[#242A35]">
             <button
               type="button"
               onClick={() => setLeftTab('files')}
-              className={`px-1.5 py-1.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`px-1 py-1.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 leftTab === 'files'
                   ? 'bg-[#181C24] text-[#F1F5F9]'
                   : 'text-[#94A3B8] hover:text-[#F1F5F9]'
@@ -579,7 +977,7 @@ export function WorkspaceView() {
               type="button"
               onClick={() => setLeftTab('tasks')}
               title={`${completedTaskCount} of ${taskPlan.steps.length} tasks completed`}
-              className={`px-1.5 py-1.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`px-1 py-1.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 leftTab === 'tasks'
                   ? 'bg-[#181C24] text-[#F1F5F9]'
                   : 'text-[#94A3B8] hover:text-[#F1F5F9]'
@@ -587,15 +985,36 @@ export function WorkspaceView() {
             >
               Tasks
               {taskPlan.steps.length > 0 && (
-                <span className="ml-1 font-mono text-[10px] text-[#64748B] tabular-nums">
+                <span className="ml-0.5 font-mono text-[10px] text-[#64748B] tabular-nums">
                   {completedTaskCount}/{taskPlan.steps.length}
                 </span>
               )}
             </button>
             <button
               type="button"
+              onClick={() => setLeftTab('tests')}
+              title="Real-time Workspace Test Runner"
+              className={`px-1 py-1.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                leftTab === 'tests'
+                  ? 'bg-[#181C24] text-[#F1F5F9]'
+                  : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+              }`}
+            >
+              Tests
+              {testRunSummary.failed > 0 ? (
+                <span className="ml-0.5 font-mono text-[10px] text-red-400 tabular-nums">
+                  {testRunSummary.failed}
+                </span>
+              ) : testRunSummary.passed > 0 ? (
+                <span className="ml-0.5 font-mono text-[10px] text-emerald-400 tabular-nums">
+                  {testRunSummary.passed}
+                </span>
+              ) : null}
+            </button>
+            <button
+              type="button"
               onClick={() => setLeftTab('checkpoints')}
-              className={`px-1.5 py-1.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`px-1 py-1.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 leftTab === 'checkpoints'
                   ? 'bg-[#181C24] text-[#F1F5F9]'
                   : 'text-[#94A3B8] hover:text-[#F1F5F9]'
@@ -603,7 +1022,7 @@ export function WorkspaceView() {
             >
               Git
               {modifiedPaths.size > 0 && (
-                <span className="ml-1 font-mono text-[10px] text-[#60A5FA] tabular-nums">
+                <span className="ml-0.5 font-mono text-[10px] text-[#60A5FA] tabular-nums">
                   {modifiedPaths.size}
                 </span>
               )}
@@ -611,7 +1030,7 @@ export function WorkspaceView() {
             <button
               type="button"
               onClick={() => setLeftTab('skills')}
-              className={`px-1.5 py-1.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`px-1 py-1.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 leftTab === 'skills'
                   ? 'bg-[#181C24] text-[#F1F5F9]'
                   : 'text-[#94A3B8] hover:text-[#F1F5F9]'
@@ -659,6 +1078,44 @@ export function WorkspaceView() {
                 setEditorMode('code');
               }
             }}
+          />
+        )}
+
+        {/* TAB: REAL-TIME TEST RUNNER */}
+        {leftTab === 'tests' && (
+          <TestRunner
+            suites={testSuites}
+            summary={testRunSummary}
+            isRunning={runningTests}
+            watchOnEdit={watchTestsOnEdit}
+            includeIntegritySuite={includeIntegritySuite}
+            onToggleWatchOnEdit={() => setWatchTestsOnEdit((v) => !v)}
+            onToggleIntegritySuite={() => setIncludeIntegritySuite((v) => !v)}
+            onRunSuites={(targetPaths, filterPat) => void handleRunTestSuites(targetPaths, filterPat)}
+            onStopRun={handleStopTests}
+            onClearResults={() => {
+              setSuiteResultsById({});
+              setTestRunSummary({
+                runId: '',
+                totalSuites: testSuites.length,
+                totalTests: 0,
+                passed: 0,
+                failed: 0,
+                skipped: 0,
+                durationMs: 0,
+                status: 'idle',
+              });
+            }}
+            onOpenFileByPath={(path) => {
+              const match = files.find((f) => f.path === path);
+              if (match) {
+                setActiveFileId(match.id);
+                setProposal(null);
+                setEditorMode('code');
+              }
+            }}
+            onCreateTestFile={handleCreateTestFile}
+            onFixFailureWithAgent={handleFixTestFailureWithAgent}
           />
         )}
 
