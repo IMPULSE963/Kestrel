@@ -47,6 +47,7 @@ export function WorkspaceSettingsModal({
   onExportJsonSnapshot,
 }: WorkspaceSettingsModalProps) {
   const {
+    activeProject,
     files,
     activeFile,
     checkpoints,
@@ -68,7 +69,9 @@ export function WorkspaceSettingsModal({
 
   const [options, setOptions] = useState<ProjectZipOptions>(() => ({
     ...DEFAULT_ZIP_OPTIONS,
-    archiveName: `kestrel-project-${new Date().toISOString().slice(0, 10)}`,
+    archiveName: `${sanitizeArchiveName(activeProject.name)}-${new Date()
+      .toISOString()
+      .slice(0, 10)}`,
   }));
   const [exporting, setExporting] = useState(false);
   const [lastExportSummary, setLastExportSummary] = useState<string | null>(null);
@@ -210,7 +213,10 @@ export function WorkspaceSettingsModal({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-medium text-[#F1F5F9]">
                 <SlidersHorizontal className="w-3.5 h-3.5 text-[#60A5FA]" />
-                <span>Active Workspace Configuration</span>
+                <span>
+                  Isolated Environment: {activeProject.name} ({activeProject.runtimeLabel} ·{' '}
+                  {activeProject.envVars.length} ENV)
+                </span>
               </div>
               <button
                 type="button"

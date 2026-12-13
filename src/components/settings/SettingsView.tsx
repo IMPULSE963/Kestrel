@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Archive, Download, Loader2, RotateCcw } from 'lucide-react';
 import { usePlatform } from '../../store/PlatformContext';
 import { TokenBudgetConfigPanel } from './TokenBudgetConfigPanel';
+import { GoogleDriveSettingsSection } from './GoogleDriveSettingsSection';
 import { DEFAULT_ZIP_OPTIONS, exportProjectAsZip, formatBytes } from '../../lib/zipExport';
 
 export function SettingsView() {
@@ -90,8 +91,8 @@ export function SettingsView() {
           <div>
             <h1 className="text-xl font-semibold text-[#F1F5F9]">Platform Settings</h1>
             <p className="text-xs text-[#94A3B8] mt-1">
-              Configure manual token budgets, contributing models, and automated notification
-              thresholds shared across the platform header, Workspace, and Studio.
+              Configure manual token budgets, contributing models, Google Drive cloud backups, and
+              automated notification thresholds shared across Kestrel.
             </p>
           </div>
           <button
@@ -105,6 +106,9 @@ export function SettingsView() {
 
         {/* Token Budget & Notification Configuration Panel */}
         <TokenBudgetConfigPanel />
+
+        {/* Google Drive Sync & Cloud Backups */}
+        <GoogleDriveSettingsSection />
 
         {/* Local Workspace Storage & Portability */}
         <section className="rounded-md border border-[#242A35] bg-[#12151B] p-5 flex flex-wrap items-center justify-between gap-4">
@@ -153,3 +157,4 @@ export function SettingsView() {
     </div>
   );
 }
+

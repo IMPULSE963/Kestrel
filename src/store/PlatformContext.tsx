@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AgentExecutionTurn,
   AgentSkill,
   ArenaRun,
   ChatThread,
@@ -8,14 +9,22 @@ import {
   ExecutionTrace,
   GeminiModelId,
   GeminiTextModel,
+  LastDriveAutoSyncInfo,
+  LinkedDriveFileMeta,
   ManagedAgentState,
   ManagedAgentStatus,
   McpServerConfig,
+  MountedDriveDirectory,
   PillarId,
+  ProjectAccentColor,
+  ProjectEnvironmentSnapshot,
+  ProjectEnvironmentStats,
+  ProjectEnvVar,
+  ProjectMetadata,
+  ProjectTemplateId,
   PromptSchemaDraft,
   TaskPlan,
   TaskStepStatus,
-  TEXT_MODELS,
   TokenBudgetConfig,
   VideoGenerationJob,
   VideoTimelineClip,
@@ -43,6 +52,17 @@ import {
   TokenAlertLevel,
   TokenSegment,
 } from '../lib/tokens';
+import {
+  buildProjectEnvironmentFromTemplate,
+  deleteProjectEnvironment,
+  loadOrInitializeProjectsRegistry,
+  loadProjectEnvironment,
+  PROJECT_TEMPLATES,
+  ProjectsRegistry,
+  readProjectStats,
+  saveProjectEnvironment,
+  saveProjectsRegistry,
+} from '../lib/projects';
 
 export type StudioTabId = 'timeline' | 'video' | 'schema' | 'workflow';
 export type LabTabId = 'arena' | 'runner' | 'evals' | 'traces';
@@ -63,59 +83,14 @@ export interface LiveContextUsage {
   lastReportedApiTokens?: number;
 }
 
-const STORAGE_KEY = 'kestrel_platform_state_v1';
-
-interface PersistedState {
-  files: WorkspaceFile[];
-  activeFileId: string;
-  checkpoints: Checkpoint[];
-  skills: AgentSkill[];
-  mcpServers: McpServerConfig[];
-  threads: ChatThread[];
-  activeThreadId: string;
-  promptSchema: PromptSchemaDraft;
-  workflowNodes: WorkflowNode[];
-  arenaRuns: ArenaRun[];
-  evalCases: EvalCase[];
-  traces: ExecutionTrace[];
-  quickAskModel: GeminiTextModel;
-  taskPlan: TaskPlan;
-  tokenBudgetCap?: number | null;
-  tokenBudgetConfig: TokenBudgetConfig;
+export interface CreateProjectInput {
+  name: string;
+  description?: string;
+  template: ProjectTemplateId;
+  runtimeLabel?: string;
+  accentColor?: ProjectAccentColor;
+  envVars?: ProjectEnvVar[];
 }
-
-const VALID_TEXT_MODELS = new Set<GeminiTextModel>(TEXT_MODELS.map((m) => m.id));
-const DEFAULT_QUICK_ASK_MODEL: GeminiTextModel = 'gemini-3.1-flash-lite';
-const DEFAULT_TASK_PLAN: TaskPlan = {
-  goal: 'Audit workspace for legacy Gemini SDK patterns and verify structured review schema',
-  updatedAt: new Date().toISOString(),
-  steps: [
-    {
-      id: 'step-starter-1',
-      title: 'Audit legacy migration file',
-      detail: 'Inspect src/legacy-migration.ts for deprecated SDK imports and gemini-1.5 usage.',
-      targetFile: 'src/legacy-migration.ts',
-      status: 'pending',
-      updatedAt: new Date().toISOString(),
-    },
-    {
-      id: 'step-starter-2',
-      title: 'Refactor to Interactions API',
-      detail: 'Migrate legacy calls to @google/genai ai.interactions.create using Gemini 4 models.',
-      targetFile: 'src/agent.ts',
-      status: 'pending',
-      updatedAt: new Date().toISOString(),
-    },
-    {
-      id: 'step-starter-3',
-      title: 'Verify structured output schema',
-      detail: 'Confirm schemas/review.schema.json covers all required review fields.',
-      targetFile: 'schemas/review.schema.json',
-      status: 'pending',
-      updatedAt: new Date().toISOString(),
-    },
-  ],
-};
 
 const DEFAULT_TIMELINE_CLIPS: VideoTimelineClip[] = [
   {
@@ -162,98 +137,16 @@ const DEFAULT_TIMELINE_CLIPS: VideoTimelineClip[] = [
   },
 ];
 
-function loadInitialState(): PersistedState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<PersistedState>;
-      if (Array.isArray(parsed.files) && parsed.files.length > 0) {
-        return {
-          files: parsed.files,
-          activeFileId: parsed.activeFileId || parsed.files[0].id,
-          checkpoints:
-            Array.isArray(parsed.checkpoints) && parsed.checkpoints.length > 0
-              ? parsed.checkpoints
-              : DEFAULT_CHECKPOINTS,
-          skills:
-            Array.isArray(parsed.skills) && parsed.skills.length > 0
-              ? parsed.skills
-              : DEFAULT_SKILLS,
-          mcpServers:
-            Array.isArray(parsed.mcpServers) && parsed.mcpServers.length > 0
-              ? parsed.mcpServers
-              : DEFAULT_MCP_SERVERS,
-          threads:
-            Array.isArray(parsed.threads) && parsed.threads.length > 0
-              ? parsed.threads
-              : DEFAULT_THREADS,
-          activeThreadId:
-            parsed.activeThreadId ||
-            (Array.isArray(parsed.threads) && parsed.threads[0]?.id) ||
-            DEFAULT_THREADS[0].id,
-          promptSchema: parsed.promptSchema || DEFAULT_PROMPT_SCHEMA,
-          workflowNodes:
-            Array.isArray(parsed.workflowNodes) && parsed.workflowNodes.length > 0
-              ? parsed.workflowNodes
-              : DEFAULT_WORKFLOW_NODES,
-          arenaRuns: Array.isArray(parsed.arenaRuns) ? parsed.arenaRuns : [],
-          evalCases:
-            Array.isArray(parsed.evalCases) && parsed.evalCases.length > 0
-              ? parsed.evalCases
-              : DEFAULT_EVAL_CASES,
-          traces: Array.isArray(parsed.traces) ? parsed.traces : [],
-          quickAskModel:
-            parsed.quickAskModel && VALID_TEXT_MODELS.has(parsed.quickAskModel)
-              ? parsed.quickAskModel
-              : DEFAULT_QUICK_ASK_MODEL,
-          taskPlan:
-            parsed.taskPlan && Array.isArray(parsed.taskPlan.steps)
-              ? parsed.taskPlan
-              : DEFAULT_TASK_PLAN,
-          tokenBudgetConfig: parsed.tokenBudgetConfig
-            ? {
-                manualBudget:
-                  typeof parsed.tokenBudgetConfig.manualBudget === 'number'
-                    ? parsed.tokenBudgetConfig.manualBudget
-                    : null,
-                includedModels: {
-                  ...DEFAULT_TOKEN_BUDGET_CONFIG.includedModels,
-                  ...(parsed.tokenBudgetConfig.includedModels || {}),
-                },
-                notifications: {
-                  ...DEFAULT_TOKEN_BUDGET_CONFIG.notifications,
-                  ...(parsed.tokenBudgetConfig.notifications || {}),
-                },
-              }
-            : {
-                ...DEFAULT_TOKEN_BUDGET_CONFIG,
-                manualBudget:
-                  typeof parsed.tokenBudgetCap === 'number' ? parsed.tokenBudgetCap : null,
-              },
-        };
-      }
-    }
-  } catch {
-    // Fall back to clean defaults if localStorage is corrupt or unavailable
-  }
-
-  return {
-    files: DEFAULT_FILES,
-    activeFileId: DEFAULT_FILES[1].id, // Open src/agent.ts initially
-    checkpoints: DEFAULT_CHECKPOINTS,
-    skills: DEFAULT_SKILLS,
-    mcpServers: DEFAULT_MCP_SERVERS,
-    threads: DEFAULT_THREADS,
-    activeThreadId: DEFAULT_THREADS[0].id,
-    promptSchema: DEFAULT_PROMPT_SCHEMA,
-    workflowNodes: DEFAULT_WORKFLOW_NODES,
-    arenaRuns: [],
-    evalCases: DEFAULT_EVAL_CASES,
-    traces: [],
-    quickAskModel: DEFAULT_QUICK_ASK_MODEL,
-    taskPlan: DEFAULT_TASK_PLAN,
-    tokenBudgetConfig: DEFAULT_TOKEN_BUDGET_CONFIG,
-  };
+function loadInitialProjectBootstrap(): {
+  registry: ProjectsRegistry;
+  env: ProjectEnvironmentSnapshot;
+} {
+  const registry = loadOrInitializeProjectsRegistry();
+  const activeMeta =
+    registry.projects.find((p) => p.id === registry.activeProjectId) ||
+    registry.projects[0];
+  const env = loadProjectEnvironment(activeMeta);
+  return { registry, env };
 }
 
 interface ToastItem {
@@ -263,6 +156,23 @@ interface ToastItem {
 }
 
 interface PlatformContextValue {
+  projects: ProjectMetadata[];
+  activeProject: ProjectMetadata;
+  projectStatsById: Record<string, ProjectEnvironmentStats>;
+  switchProject: (projectId: string) => void;
+  createProject: (input: CreateProjectInput) => ProjectMetadata;
+  updateProjectMeta: (
+    projectId: string,
+    patch: Partial<
+      Pick<
+        ProjectMetadata,
+        'name' | 'description' | 'runtimeLabel' | 'accentColor' | 'envVars' | 'collabRoomId'
+      >
+    >
+  ) => void;
+  duplicateProject: (sourceProjectId: string, newName?: string) => ProjectMetadata;
+  deleteProject: (projectId: string) => void;
+
   activePillar: PillarId;
   setActivePillar: (pillar: PillarId) => void;
 
@@ -271,7 +181,11 @@ interface PlatformContextValue {
   activeFile: WorkspaceFile;
   setActiveFileId: (id: string) => void;
   updateFileContent: (id: string, content: string) => void;
-  createFile: (path: string, initialContent?: string) => WorkspaceFile;
+  createFile: (
+    path: string,
+    initialContent?: string,
+    options?: { activate?: boolean }
+  ) => WorkspaceFile;
   deleteFile: (id: string) => void;
   renameFile: (id: string, newPath: string) => void;
 
@@ -324,6 +238,14 @@ interface PlatformContextValue {
   recordTrace: (trace: Omit<ExecutionTrace, 'id' | 'timestamp'>) => void;
   clearTraces: () => void;
 
+  agentExecutionTurns: AgentExecutionTurn[];
+  addAgentExecutionTurn: (turn: AgentExecutionTurn) => void;
+  updateAgentExecutionTurn: (
+    turnId: string,
+    updater: (turn: AgentExecutionTurn) => AgentExecutionTurn
+  ) => void;
+  clearAgentExecutionTurns: () => void;
+
   toasts: ToastItem[];
   pushToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
   dismissToast: (id: string) => void;
@@ -343,6 +265,15 @@ interface PlatformContextValue {
     status: TaskStepStatus,
     agentNote?: string
   ) => void;
+
+  linkedDriveFiles: Record<string, LinkedDriveFileMeta>;
+  setLinkedDriveFiles: React.Dispatch<
+    React.SetStateAction<Record<string, LinkedDriveFileMeta>>
+  >;
+  mountedDriveDirectories: MountedDriveDirectory[];
+  setMountedDriveDirectories: React.Dispatch<React.SetStateAction<MountedDriveDirectory[]>>;
+  lastDriveAutoSync: LastDriveAutoSyncInfo | null;
+  setLastDriveAutoSync: React.Dispatch<React.SetStateAction<LastDriveAutoSyncInfo | null>>;
 
   workspaceChatDraft: string;
   setWorkspaceChatDraft: (draft: string) => void;
@@ -374,28 +305,51 @@ interface PlatformContextValue {
 const PlatformContext = createContext<PlatformContextValue | null>(null);
 
 export function PlatformProvider({ children }: { children: React.ReactNode }) {
-  const [initial] = useState<PersistedState>(() => loadInitialState());
+  const [bootstrap] = useState(() => loadInitialProjectBootstrap());
+
+  const [projects, setProjects] = useState<ProjectMetadata[]>(bootstrap.registry.projects);
+  const [activeProjectId, setActiveProjectId] = useState<string>(
+    bootstrap.registry.activeProjectId
+  );
+
+  const activeProject = useMemo(
+    () => projects.find((p) => p.id === activeProjectId) || projects[0],
+    [projects, activeProjectId]
+  );
 
   const [activePillar, setActivePillar] = useState<PillarId>('workspace');
-  const [files, setFiles] = useState<WorkspaceFile[]>(initial.files);
-  const [activeFileId, setActiveFileId] = useState<string>(initial.activeFileId);
-  const [checkpoints, setCheckpoints] = useState<Checkpoint[]>(initial.checkpoints);
-  const [skills, setSkills] = useState<AgentSkill[]>(initial.skills);
-  const [mcpServers, setMcpServers] = useState<McpServerConfig[]>(initial.mcpServers);
-  const [threads, setThreads] = useState<ChatThread[]>(initial.threads);
-  const [activeThreadId, setActiveThreadId] = useState<string>(initial.activeThreadId);
+  const [files, setFiles] = useState<WorkspaceFile[]>(bootstrap.env.files);
+  const [activeFileId, setActiveFileId] = useState<string>(bootstrap.env.activeFileId);
+  const [checkpoints, setCheckpoints] = useState<Checkpoint[]>(bootstrap.env.checkpoints);
+  const [skills, setSkills] = useState<AgentSkill[]>(bootstrap.env.skills);
+  const [mcpServers, setMcpServers] = useState<McpServerConfig[]>(bootstrap.env.mcpServers);
+  const [threads, setThreads] = useState<ChatThread[]>(bootstrap.env.threads);
+  const [activeThreadId, setActiveThreadId] = useState<string>(bootstrap.env.activeThreadId);
   const [videoJobs, setVideoJobs] = useState<VideoGenerationJob[]>([]);
   const [timelineClips, setTimelineClips] = useState<VideoTimelineClip[]>(DEFAULT_TIMELINE_CLIPS);
-  const [promptSchema, setPromptSchema] = useState<PromptSchemaDraft>(initial.promptSchema);
-  const [workflowNodes, setWorkflowNodes] = useState<WorkflowNode[]>(initial.workflowNodes);
-  const [arenaRuns, setArenaRuns] = useState<ArenaRun[]>(initial.arenaRuns);
-  const [evalCases, setEvalCases] = useState<EvalCase[]>(initial.evalCases);
-  const [traces, setTraces] = useState<ExecutionTrace[]>(initial.traces);
-  const [quickAskModel, setQuickAskModel] = useState<GeminiTextModel>(initial.quickAskModel);
-  const [taskPlan, setTaskPlan] = useState<TaskPlan>(initial.taskPlan);
-  const [tokenBudgetConfig, setTokenBudgetConfig] = useState<TokenBudgetConfig>(
-    initial.tokenBudgetConfig
+  const [promptSchema, setPromptSchema] = useState<PromptSchemaDraft>(bootstrap.env.promptSchema);
+  const [workflowNodes, setWorkflowNodes] = useState<WorkflowNode[]>(bootstrap.env.workflowNodes);
+  const [arenaRuns, setArenaRuns] = useState<ArenaRun[]>(bootstrap.env.arenaRuns);
+  const [evalCases, setEvalCases] = useState<EvalCase[]>(bootstrap.env.evalCases);
+  const [traces, setTraces] = useState<ExecutionTrace[]>(bootstrap.env.traces);
+  const [agentExecutionTurns, setAgentExecutionTurns] = useState<AgentExecutionTurn[]>(
+    bootstrap.env.agentExecutionTurns || []
   );
+  const [quickAskModel, setQuickAskModel] = useState<GeminiTextModel>(bootstrap.env.quickAskModel);
+  const [taskPlan, setTaskPlan] = useState<TaskPlan>(bootstrap.env.taskPlan);
+  const [tokenBudgetConfig, setTokenBudgetConfig] = useState<TokenBudgetConfig>(
+    bootstrap.env.tokenBudgetConfig
+  );
+  const [linkedDriveFiles, setLinkedDriveFiles] = useState<Record<string, LinkedDriveFileMeta>>(
+    bootstrap.env.linkedDriveFiles
+  );
+  const [mountedDriveDirectories, setMountedDriveDirectories] = useState<MountedDriveDirectory[]>(
+    bootstrap.env.mountedDriveDirectories
+  );
+  const [lastDriveAutoSync, setLastDriveAutoSync] = useState<LastDriveAutoSyncInfo | null>(
+    bootstrap.env.lastDriveAutoSync
+  );
+
   const tokenBudgetCap = tokenBudgetConfig.manualBudget;
   const setTokenBudgetCap = useCallback((cap: number | null) => {
     setTokenBudgetConfig((prev) => ({ ...prev, manualBudget: cap }));
@@ -508,33 +462,29 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  // Persist to localStorage (debounced 350ms)
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      try {
-        const snapshot: PersistedState = {
-          files,
-          activeFileId,
-          checkpoints: checkpoints.slice(0, 25),
-          skills,
-          mcpServers,
-          threads: threads.slice(0, 20),
-          activeThreadId,
-          promptSchema,
-          workflowNodes,
-          arenaRuns: arenaRuns.slice(0, 15),
-          evalCases,
-          traces: traces.slice(0, 80),
-          quickAskModel,
-          taskPlan,
-          tokenBudgetConfig,
-        };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
-      } catch {
-        // Ignore quota errors cleanly
-      }
-    }, 350);
-    return () => window.clearTimeout(timer);
+  // Build live snapshot of current active project's isolated environment
+  const buildCurrentEnvSnapshot = useCallback((): ProjectEnvironmentSnapshot => {
+    return {
+      files,
+      activeFileId,
+      checkpoints: checkpoints.slice(0, 25),
+      skills,
+      mcpServers,
+      threads: threads.slice(0, 20),
+      activeThreadId,
+      promptSchema,
+      workflowNodes,
+      arenaRuns: arenaRuns.slice(0, 15),
+      evalCases,
+      traces: traces.slice(0, 80),
+      agentExecutionTurns: agentExecutionTurns.slice(-30),
+      quickAskModel,
+      taskPlan,
+      tokenBudgetConfig,
+      linkedDriveFiles,
+      mountedDriveDirectories,
+      lastDriveAutoSync,
+    };
   }, [
     files,
     activeFileId,
@@ -548,9 +498,265 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     arenaRuns,
     evalCases,
     traces,
+    agentExecutionTurns,
     quickAskModel,
     taskPlan,
     tokenBudgetConfig,
+    linkedDriveFiles,
+    mountedDriveDirectories,
+    lastDriveAutoSync,
+  ]);
+
+  // Persist project registry immediately when projects or activeProjectId change
+  useEffect(() => {
+    saveProjectsRegistry({
+      activeProjectId: activeProject.id,
+      projects,
+    });
+  }, [projects, activeProject.id]);
+
+  // Persist active project's isolated environment to its dedicated storage key (debounced 300ms)
+  useEffect(() => {
+    const targetId = activeProject.id;
+    const timer = window.setTimeout(() => {
+      saveProjectEnvironment(targetId, buildCurrentEnvSnapshot());
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [activeProject.id, buildCurrentEnvSnapshot]);
+
+  const hydrateEnvSnapshot = useCallback((env: ProjectEnvironmentSnapshot) => {
+    setFiles(env.files);
+    setActiveFileId(env.activeFileId);
+    setCheckpoints(env.checkpoints);
+    setSkills(env.skills);
+    setMcpServers(env.mcpServers);
+    setThreads(env.threads);
+    setActiveThreadId(env.activeThreadId);
+    setPromptSchema(env.promptSchema);
+    setWorkflowNodes(env.workflowNodes);
+    setArenaRuns(env.arenaRuns);
+    setEvalCases(env.evalCases);
+    setTraces(env.traces);
+    setAgentExecutionTurns(env.agentExecutionTurns || []);
+    setQuickAskModel(env.quickAskModel);
+    setTaskPlan(env.taskPlan);
+    setTokenBudgetConfig(env.tokenBudgetConfig);
+    setLinkedDriveFiles(env.linkedDriveFiles || {});
+    setMountedDriveDirectories(env.mountedDriveDirectories || []);
+    setLastDriveAutoSync(env.lastDriveAutoSync || null);
+    setWorkspaceChatDraft('');
+    setVideoJobs([]);
+    setTimelineClips(DEFAULT_TIMELINE_CLIPS);
+  }, []);
+
+  const switchProject = useCallback(
+    (targetProjectId: string) => {
+      if (targetProjectId === activeProject.id) return;
+      const targetMeta = projects.find((p) => p.id === targetProjectId);
+      if (!targetMeta) return;
+
+      // Flush outgoing project's isolated environment cleanly before loading incoming project
+      const outgoingSnapshot = buildCurrentEnvSnapshot();
+      saveProjectEnvironment(activeProject.id, outgoingSnapshot);
+
+      const now = new Date().toISOString();
+      const nextEnv = loadProjectEnvironment(targetMeta);
+      setProjects((prev) =>
+        prev.map((p) => (p.id === activeProject.id ? { ...p, updatedAt: now } : p))
+      );
+      setActiveProjectId(targetMeta.id);
+      hydrateEnvSnapshot(nextEnv);
+      pushToast(`Switched to isolated project "${targetMeta.name}"`, 'info');
+    },
+    [activeProject.id, projects, buildCurrentEnvSnapshot, hydrateEnvSnapshot, pushToast]
+  );
+
+  const createProject = useCallback(
+    (input: CreateProjectInput): ProjectMetadata => {
+      const now = new Date().toISOString();
+      const newId = `proj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const cleanName = input.name.trim() || `Project ${projects.length + 1}`;
+
+      // Flush current active project first
+      const currentSnapshot = buildCurrentEnvSnapshot();
+      saveProjectEnvironment(activeProject.id, currentSnapshot);
+
+      let resolvedTemplate: Exclude<ProjectTemplateId, 'clone'> = 'gemini-agent';
+      let newEnv: ProjectEnvironmentSnapshot;
+
+      if (input.template === 'clone') {
+        resolvedTemplate = activeProject.template;
+        newEnv = structuredClone(currentSnapshot);
+        // Isolate Drive auto-sync & IDs on clone so clones don't collide
+        newEnv.mountedDriveDirectories = newEnv.mountedDriveDirectories.map((m) => ({
+          ...m,
+          autoSync: false,
+          syncStatus: 'idle',
+        }));
+        newEnv.lastDriveAutoSync = null;
+      } else {
+        resolvedTemplate = input.template;
+        newEnv = buildProjectEnvironmentFromTemplate(resolvedTemplate, cleanName, newId);
+      }
+
+      const tplSpec =
+        PROJECT_TEMPLATES.find((t) => t.id === resolvedTemplate) || PROJECT_TEMPLATES[0];
+
+      const defaultEnvVars: ProjectEnvVar[] =
+        input.envVars && input.envVars.length > 0
+          ? input.envVars
+          : input.template === 'clone'
+          ? activeProject.envVars.map((v, idx) => ({
+              ...v,
+              id: `env-${Date.now()}-${idx}`,
+            }))
+          : tplSpec.defaultEnvVars.map((v, idx) => ({
+              id: `env-${Date.now()}-${idx}`,
+              key: v.key,
+              value: v.value,
+              isSecret: v.isSecret,
+            }));
+
+      const newMeta: ProjectMetadata = {
+        id: newId,
+        name: cleanName,
+        description:
+          input.description?.trim() ||
+          (input.template === 'clone'
+            ? `Isolated clone of ${activeProject.name}`
+            : tplSpec.subtitle),
+        template: resolvedTemplate,
+        runtimeLabel: input.runtimeLabel?.trim() || tplSpec.runtimeLabel,
+        accentColor: input.accentColor || tplSpec.defaultAccent,
+        envVars: defaultEnvVars,
+        collabRoomId: `proj-${newId.slice(-6)}`,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      saveProjectEnvironment(newId, newEnv);
+      setProjects((prev) => [newMeta, ...prev]);
+      setActiveProjectId(newId);
+      hydrateEnvSnapshot(newEnv);
+      pushToast(`Created isolated project "${cleanName}"`, 'success');
+      return newMeta;
+    },
+    [
+      projects.length,
+      activeProject,
+      buildCurrentEnvSnapshot,
+      hydrateEnvSnapshot,
+      pushToast,
+    ]
+  );
+
+  const updateProjectMeta = useCallback(
+    (
+      projectId: string,
+      patch: Partial<
+        Pick<
+          ProjectMetadata,
+          'name' | 'description' | 'runtimeLabel' | 'accentColor' | 'envVars' | 'collabRoomId'
+        >
+      >
+    ) => {
+      const now = new Date().toISOString();
+      setProjects((prev) =>
+        prev.map((p) => (p.id === projectId ? { ...p, ...patch, updatedAt: now } : p))
+      );
+    },
+    []
+  );
+
+  const duplicateProject = useCallback(
+    (sourceProjectId: string, newName?: string): ProjectMetadata => {
+      const sourceMeta = projects.find((p) => p.id === sourceProjectId) || activeProject;
+      const sourceEnv =
+        sourceMeta.id === activeProject.id
+          ? buildCurrentEnvSnapshot()
+          : loadProjectEnvironment(sourceMeta);
+
+      saveProjectEnvironment(activeProject.id, buildCurrentEnvSnapshot());
+
+      const now = new Date().toISOString();
+      const newId = `proj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const clonedEnv = structuredClone(sourceEnv);
+      clonedEnv.mountedDriveDirectories = clonedEnv.mountedDriveDirectories.map((m) => ({
+        ...m,
+        autoSync: false,
+        syncStatus: 'idle',
+      }));
+      clonedEnv.lastDriveAutoSync = null;
+
+      const copyMeta: ProjectMetadata = {
+        ...sourceMeta,
+        id: newId,
+        name: newName?.trim() || `${sourceMeta.name} Copy`,
+        description: sourceMeta.description,
+        envVars: sourceMeta.envVars.map((v, idx) => ({
+          ...v,
+          id: `env-${Date.now()}-${idx}`,
+        })),
+        collabRoomId: `proj-${newId.slice(-6)}`,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      saveProjectEnvironment(newId, clonedEnv);
+      setProjects((prev) => [copyMeta, ...prev]);
+      setActiveProjectId(newId);
+      hydrateEnvSnapshot(clonedEnv);
+      pushToast(`Cloned "${sourceMeta.name}" into isolated environment`, 'success');
+      return copyMeta;
+    },
+    [projects, activeProject, buildCurrentEnvSnapshot, hydrateEnvSnapshot, pushToast]
+  );
+
+  const deleteProject = useCallback(
+    (projectId: string) => {
+      if (projects.length <= 1) {
+        pushToast('At least one project environment must remain.', 'error');
+        return;
+      }
+      const target = projects.find((p) => p.id === projectId);
+      if (!target) return;
+
+      const remaining = projects.filter((p) => p.id !== projectId);
+      deleteProjectEnvironment(projectId);
+
+      if (projectId === activeProject.id && remaining[0]) {
+        const nextEnv = loadProjectEnvironment(remaining[0]);
+        setActiveProjectId(remaining[0].id);
+        hydrateEnvSnapshot(nextEnv);
+      }
+      setProjects(remaining);
+      pushToast(`Deleted isolated project "${target.name}"`, 'info');
+    },
+    [projects, activeProject.id, hydrateEnvSnapshot, pushToast]
+  );
+
+  const projectStatsById = useMemo(() => {
+    const stats: Record<string, ProjectEnvironmentStats> = {};
+    for (const proj of projects) {
+      if (proj.id === activeProject.id) {
+        stats[proj.id] = {
+          fileCount: files.length,
+          checkpointCount: checkpoints.length,
+          mountedDriveCount: mountedDriveDirectories.length,
+          threadCount: threads.length,
+        };
+      } else {
+        stats[proj.id] = readProjectStats(proj.id);
+      }
+    }
+    return stats;
+  }, [
+    projects,
+    activeProject.id,
+    files.length,
+    checkpoints.length,
+    mountedDriveDirectories.length,
+    threads.length,
   ]);
 
   const activeFile = files.find((f) => f.id === activeFileId) || files[0];
@@ -561,19 +767,24 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, content, updatedAt } : f)));
   }, []);
 
-  const createFile = useCallback((filePath: string, initialContent = '') => {
-    const cleanPath = filePath.trim().replace(/^\/+/, '') || `untitled-${Date.now()}.ts`;
-    const newFile: WorkspaceFile = {
-      id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      path: cleanPath,
-      language: detectLanguageFromPath(cleanPath),
-      content: initialContent,
-      updatedAt: new Date().toISOString(),
-    };
-    setFiles((prev) => [...prev, newFile]);
-    setActiveFileId(newFile.id);
-    return newFile;
-  }, []);
+  const createFile = useCallback(
+    (filePath: string, initialContent = '', options?: { activate?: boolean }) => {
+      const cleanPath = filePath.trim().replace(/^\/+/, '') || `untitled-${Date.now()}.ts`;
+      const newFile: WorkspaceFile = {
+        id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        path: cleanPath,
+        language: detectLanguageFromPath(cleanPath),
+        content: initialContent,
+        updatedAt: new Date().toISOString(),
+      };
+      setFiles((prev) => [...prev, newFile]);
+      if (options?.activate !== false) {
+        setActiveFileId(newFile.id);
+      }
+      return newFile;
+    },
+    []
+  );
 
   const deleteFile = useCallback(
     (id: string) => {
@@ -817,10 +1028,37 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     setTraces([]);
   }, []);
 
+  const addAgentExecutionTurn = useCallback((turn: AgentExecutionTurn) => {
+    setAgentExecutionTurns((prev) => [...prev.slice(-29), turn]);
+  }, []);
+
+  const updateAgentExecutionTurn = useCallback(
+    (turnId: string, updater: (turn: AgentExecutionTurn) => AgentExecutionTurn) => {
+      setAgentExecutionTurns((prev) =>
+        prev.map((turn) => (turn.id === turnId ? updater(turn) : turn))
+      );
+    },
+    []
+  );
+
+  const clearAgentExecutionTurns = useCallback(() => {
+    setAgentExecutionTurns([]);
+  }, []);
+
   const exportPlatformSnapshot = useCallback(() => {
     return JSON.stringify(
       {
         exportedAt: new Date().toISOString(),
+        project: {
+          id: activeProject.id,
+          name: activeProject.name,
+          template: activeProject.template,
+          runtimeLabel: activeProject.runtimeLabel,
+          envVars: activeProject.envVars.map((v) => ({
+            key: v.key,
+            value: v.isSecret ? '••••••••' : v.value,
+          })),
+        },
         files,
         checkpoints,
         skills,
@@ -833,7 +1071,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       null,
       2
     );
-  }, [files, checkpoints, skills, mcpServers, promptSchema, workflowNodes, evalCases, traces]);
+  }, [activeProject, files, checkpoints, skills, mcpServers, promptSchema, workflowNodes, evalCases, traces]);
 
   const updateTaskStepStatus = useCallback(
     (stepId: string, status: TaskStepStatus, agentNote?: string) => {
@@ -857,26 +1095,15 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   );
 
   const resetPlatformState = useCallback(() => {
-    localStorage.removeItem(STORAGE_KEY);
-    setFiles(DEFAULT_FILES);
-    setActiveFileId(DEFAULT_FILES[1].id);
-    setCheckpoints(DEFAULT_CHECKPOINTS);
-    setSkills(DEFAULT_SKILLS);
-    setMcpServers(DEFAULT_MCP_SERVERS);
-    setThreads(DEFAULT_THREADS);
-    setActiveThreadId(DEFAULT_THREADS[0].id);
-    setPromptSchema(DEFAULT_PROMPT_SCHEMA);
-    setWorkflowNodes(DEFAULT_WORKFLOW_NODES);
-    setArenaRuns([]);
-    setEvalCases(DEFAULT_EVAL_CASES);
-    setTraces([]);
-    setVideoJobs([]);
-    setTimelineClips(DEFAULT_TIMELINE_CLIPS);
-    setQuickAskModel(DEFAULT_QUICK_ASK_MODEL);
-    setTaskPlan(DEFAULT_TASK_PLAN);
-    setTokenBudgetConfig(DEFAULT_TOKEN_BUDGET_CONFIG);
-    pushToast('Reset workspace to starter configuration', 'info');
-  }, [pushToast]);
+    const freshEnv = buildProjectEnvironmentFromTemplate(
+      activeProject.template,
+      activeProject.name,
+      activeProject.id
+    );
+    saveProjectEnvironment(activeProject.id, freshEnv);
+    hydrateEnvSnapshot(freshEnv);
+    pushToast(`Reset isolated environment for "${activeProject.name}"`, 'info');
+  }, [activeProject.template, activeProject.name, activeProject.id, hydrateEnvSnapshot, pushToast]);
 
   const liveContextUsage: LiveContextUsage = useMemo(() => {
     const agentsMd = files.find((f) => f.path === 'AGENTS.md')?.content || '';
@@ -1168,6 +1395,14 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   return (
     <PlatformContext.Provider
       value={{
+        projects,
+        activeProject,
+        projectStatsById,
+        switchProject,
+        createProject,
+        updateProjectMeta,
+        duplicateProject,
+        deleteProject,
         activePillar,
         setActivePillar,
         files,
@@ -1212,6 +1447,10 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         traces,
         recordTrace,
         clearTraces,
+        agentExecutionTurns,
+        addAgentExecutionTurn,
+        updateAgentExecutionTurn,
+        clearAgentExecutionTurns,
         toasts,
         pushToast,
         dismissToast,
@@ -1224,6 +1463,12 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         taskPlan,
         setTaskPlan,
         updateTaskStepStatus,
+        linkedDriveFiles,
+        setLinkedDriveFiles,
+        mountedDriveDirectories,
+        setMountedDriveDirectories,
+        lastDriveAutoSync,
+        setLastDriveAutoSync,
         workspaceChatDraft,
         setWorkspaceChatDraft,
         workspaceAttachFile,

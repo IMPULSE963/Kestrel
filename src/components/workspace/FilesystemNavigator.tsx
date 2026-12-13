@@ -4,9 +4,11 @@ import {
   Check,
   ChevronsDownUp,
   ChevronsUpDown,
+  CloudUpload,
   FilePlus,
   FolderOpen,
   FolderTree,
+  HardDrive,
   HelpCircle,
   List,
   Loader2,
@@ -17,9 +19,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { WorkspaceFile } from '../../types';
+import { MountedDriveDirectory, WorkspaceFile } from '../../types';
 import { buildFileTree, FileTreeNode, filterFilesByGlob } from '../../lib/glob';
 import { FileTree, getFileIcon } from './FileTree';
+import { AnimatedSyncIcon } from './AnimatedSyncIcon';
 
 export interface FilesystemNavigatorProps {
   files: WorkspaceFile[];
@@ -34,6 +37,11 @@ export interface FilesystemNavigatorProps {
   exportingZip?: boolean;
   onOpenWorkspaceSettings: () => void;
   onResetWorkspace: () => void;
+  onOpenDriveFolderPicker?: () => void;
+  mountedDriveCount?: number;
+  mountedDirectories?: MountedDriveDirectory[];
+  onToggleMountedAutoSync?: (mountRootPath: string) => void;
+  onPushMountedDirectory?: (mount: MountedDriveDirectory) => void;
 }
 
 const GLOB_PRESETS: Array<{ label: string; pattern: string; title: string }> = [
@@ -93,6 +101,11 @@ export function FilesystemNavigator({
   exportingZip = false,
   onOpenWorkspaceSettings,
   onResetWorkspace,
+  onOpenDriveFolderPicker,
+  mountedDriveCount = 0,
+  mountedDirectories = [],
+  onToggleMountedAutoSync,
+  onPushMountedDirectory,
 }: FilesystemNavigatorProps) {
   const [query, setQuery] = useState('');
   const [onlyModified, setOnlyModified] = useState(false);
@@ -467,6 +480,25 @@ export function FilesystemNavigator({
           >
             <FilePlus className="w-3.5 h-3.5" />
           </button>
+
+          {onOpenDriveFolderPicker && (
+            <button
+              type="button"
+              onClick={onOpenDriveFolderPicker}
+              title={
+                mountedDriveCount > 0
+                  ? `Mount Google Drive folder (${mountedDriveCount} mounted)`
+                  : 'Mount remote Google Drive folder'
+              }
+              className={`p-1.5 rounded-md border transition-colors cursor-pointer ${
+                mountedDriveCount > 0
+                  ? 'bg-[#1D283A] border-[#3B82F6]/60 text-[#60A5FA]'
+                  : 'bg-[#181C24] border-[#242A35] text-[#94A3B8] hover:text-[#F1F5F9]'
+              }`}
+            >
+              <HardDrive className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
         {/* Quick Glob Presets */}
@@ -714,6 +746,114 @@ export function FilesystemNavigator({
           orderedVisibleFiles.map((file) => renderFlatRow(file))
         )}
       </div>
+
+      {/* Mounted Google Drive Cloud Directories & Auto-Sync Status */}
+      {mountedDirectories.length > 0 && (
+        <div className="border-t border-[#242A35] bg-[#0F1218] px-2.5 py-2 space-y-1.5">
+          <div className="flex items-center justify-between text-[10px] font-medium text-[#94A3B8]">
+            <span className="inline-flex items-center gap-1">
+              <HardDrive className="w-3 h-3 text-[#60A5FA]" />
+              <span>Cloud Mounts ({mountedDirectories.length})</span>
+            </span>
+            {onOpenDriveFolderPicker && (
+              <button
+                type="button"
+                onClick={onOpenDriveFolderPicker}
+                className="text-[#60A5FA] hover:underline cursor-pointer"
+              >
+                + Mount
+              </button>
+            )}
+          </div>
+          <div className="space-y-1 max-h-24 overflow-y-auto">
+            {mountedDirectories.map((mount) => (
+              <div
+                key={mount.mountRootPath}
+                className="flex items-center justify-between gap-1.5 rounded border border-[#242A35] bg-[#0B0D11] px-2 py-1 text-[10px]"
+              >
+                <button
+                  type="button"
+                  onClick={() => setQuery(`${mount.mountRootPath}/**`)}
+                  title={`Focus ${mount.mountRootPath}/`}
+                  className="min-w-0 flex-1 text-left cursor-pointer"
+                >
+                  <span className="font-mono text-[#E2E8F0] truncate block">
+                    {mount.mountRootPath}/
+                  </span>
+                  <span
+                    className={`truncate block tabular-nums ${
+                      mount.syncStatus === 'error'
+                        ? 'text-red-400'
+                        : mount.syncStatus === 'syncing'
+                        ? 'text-[#60A5FA]'
+                        : mount.pendingCount > 0
+                        ? 'text-amber-300'
+                        : 'text-[#64748B]'
+                    }`}
+                  >
+                    {mount.syncStatus === 'syncing'
+                      ? 'Syncing to Drive...'
+                      : mount.syncStatus === 'pending'
+                      ? `${mount.pendingCount} pending push`
+                      : mount.syncStatus === 'error'
+                      ? 'Sync error'
+                      : mount.pendingCount > 0
+                      ? `${mount.pendingCount} modified`
+                      : 'In sync'}
+                  </span>
+                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  {onPushMountedDirectory &&
+                    mount.pendingCount > 0 &&
+                    mount.syncStatus !== 'syncing' && (
+                      <button
+                        type="button"
+                        onClick={() => onPushMountedDirectory(mount)}
+                        title="Push pending edits to Drive"
+                        className="p-0.5 text-amber-300 hover:text-[#60A5FA] cursor-pointer"
+                      >
+                        <CloudUpload className="w-3 h-3" />
+                      </button>
+                    )}
+                  {onToggleMountedAutoSync && (
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={mount.autoSync}
+                      aria-label={`Toggle background auto-sync for ${mount.mountRootPath}`}
+                      onClick={() => onToggleMountedAutoSync(mount.mountRootPath)}
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-medium transition-colors cursor-pointer ${
+                        mount.syncStatus === 'syncing'
+                          ? 'border-[#3B82F6]/60 bg-[#3B82F6]/15 text-[#93C5FD]'
+                          : mount.autoSync
+                          ? 'border-emerald-500/50 bg-emerald-950/40 text-emerald-300'
+                          : 'border-[#242A35] bg-[#12151B] text-[#94A3B8] hover:text-[#F1F5F9]'
+                      }`}
+                    >
+                      {mount.syncStatus === 'syncing' ? (
+                        <AnimatedSyncIcon spinning className="w-2.5 h-2.5 text-[#60A5FA]" />
+                      ) : (
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            mount.autoSync ? 'bg-emerald-400' : 'bg-[#475569]'
+                          }`}
+                        />
+                      )}
+                      <span>
+                        {mount.syncStatus === 'syncing'
+                          ? 'Syncing'
+                          : mount.autoSync
+                          ? 'Auto'
+                          : 'Off'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Footer Actions */}
       <div className="p-2.5 border-t border-[#242A35] flex items-center justify-between gap-1.5">

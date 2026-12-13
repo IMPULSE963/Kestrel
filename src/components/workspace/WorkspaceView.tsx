@@ -7,6 +7,7 @@ import {
   Copy,
   GitBranch,
   GitCommit,
+  GitFork,
   History,
   Loader2,
   RotateCcw,
@@ -14,6 +15,7 @@ import {
   Server,
   Settings2,
   ShieldCheck,
+  Terminal,
   TestTube2,
   Wand2,
   X,
@@ -26,23 +28,43 @@ import { DEFAULT_ZIP_OPTIONS, exportProjectAsZip, formatBytes } from '../../lib/
 import { useCollaborativeFile } from '../../hooks/useCollaborativeFile';
 import { ContextTokenBar } from '../shared/ContextTokenBar';
 import { AgentChatPanel, QueuedTaskRun } from './AgentChatPanel';
+import { TestGenSourceCandidate } from './AutoTestGeneratorPanel';
 import { FilesystemNavigator } from './FilesystemNavigator';
 import { GitHistoryView } from './GitHistoryView';
 import { GitCommitModal } from './GitCommitModal';
 import { TaskPlanner } from './TaskPlanner';
 import { TestRunner } from './TestRunner';
+import { TerminalLogEntry, TerminalRunner } from './TerminalRunner';
+import { AgentExecutionGraph } from './AgentExecutionGraph';
+import {
+  GoogleDrivePanel,
+} from './GoogleDrivePanel';
+import { DriveAutoSyncHeaderBadge } from './DriveAutoSyncHeaderBadge';
+import { DriveFolderPickerModal } from './DriveFolderPickerModal';
+import { DriveConfirmDialog, DriveConfirmRequest } from '../shared/DriveConfirmDialog';
 import { WorkspaceSettingsModal } from './WorkspaceSettingsModal';
 import { CollaborativeBar } from './CollaborativeBar';
 import { WorkspaceBreadcrumbs } from './WorkspaceBreadcrumbs';
+import { getAccessToken } from '../../lib/googleAuth';
 import {
+  fetchMountableDriveFolderFiles,
+  inferMimeFromFilename,
+  MountDriveFolderResult,
+  updateDriveFileContent,
+  uploadNewDriveFile,
+} from '../../lib/googleDrive';
+import {
+  DriveMountSyncStatus,
+  LinkedDriveFileMeta,
+  MountedDriveDirectory,
   TaskStep,
   WorkspaceTestCaseResult,
   WorkspaceTestRunSummary,
   WorkspaceTestSuite,
 } from '../../types';
 
-type LeftTab = 'files' | 'tasks' | 'tests' | 'checkpoints' | 'skills';
-type EditorMode = 'code' | 'diff' | 'history';
+type LeftTab = 'files' | 'tasks' | 'tests' | 'checkpoints' | 'drive' | 'skills';
+type EditorMode = 'code' | 'diff' | 'history' | 'terminal' | 'graph';
 
 function isWorkspaceTestPath(filePath: string): boolean {
   const norm = filePath.replace(/\\/g, '/').toLowerCase();
@@ -65,6 +87,8 @@ interface QuickProposal {
 
 export function WorkspaceView() {
   const {
+    activeProject,
+    updateProjectMeta,
     files,
     activeFile,
     setActiveFileId,
@@ -92,10 +116,19 @@ export function WorkspaceView() {
     quickAskModel,
     taskPlan,
     updateTaskStepStatus,
+    linkedDriveFiles,
+    setLinkedDriveFiles,
+    mountedDriveDirectories,
+    setMountedDriveDirectories,
+    lastDriveAutoSync,
+    setLastDriveAutoSync,
     promptSchema,
     workflowNodes,
     evalCases,
     recordTrace,
+    agentExecutionTurns,
+    addAgentExecutionTurn,
+    clearAgentExecutionTurns,
     pushToast,
     setManagedAgentActivity,
     exportPlatformSnapshot,
@@ -104,6 +137,11 @@ export function WorkspaceView() {
 
   const [leftTab, setLeftTab] = useState<LeftTab>('files');
   const [editorMode, setEditorMode] = useState<EditorMode>('code');
+  const [focusedGraphTurnId, setFocusedGraphTurnId] = useState<string | null>(null);
+  const [queuedChatPrompt, setQueuedChatPrompt] = useState<{
+    nonce: number;
+    prompt: string;
+  } | null>(null);
   const [directoryFocus, setDirectoryFocus] = useState<{ path: string; nonce: number } | null>(
     null
   );
@@ -122,7 +160,7 @@ export function WorkspaceView() {
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [exportingZip, setExportingZip] = useState(false);
 
-  // Real-time Yjs CRDT collaboration room (synced with ?room= query param)
+  // Real-time Yjs CRDT collaboration room (isolated per project by default)
   const [collabRoomId, setCollabRoomId] = useState<string>(() => {
     try {
       const fromUrl = new URLSearchParams(window.location.search).get('room')?.trim();
@@ -130,7 +168,7 @@ export function WorkspaceView() {
     } catch {
       // Ignore
     }
-    return 'main';
+    return activeProject.collabRoomId || 'main';
   });
   const [copiedInvite, setCopiedInvite] = useState(false);
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -152,6 +190,7 @@ export function WorkspaceView() {
 
   const handleChangeCollabRoom = (nextRoom: string) => {
     setCollabRoomId(nextRoom);
+    updateProjectMeta(activeProject.id, { collabRoomId: nextRoom });
     try {
       const url = new URL(window.location.href);
       url.searchParams.set('room', nextRoom);
@@ -197,6 +236,507 @@ export function WorkspaceView() {
   const completedTaskCount = useMemo(
     () => taskPlan.steps.filter((s) => s.status === 'completed').length,
     [taskPlan.steps]
+  );
+
+  // Linked Workspace <-> Google Drive files for push-back sync (scoped per project)
+  const linkedDriveFilesRef = useRef<Record<string, LinkedDriveFileMeta>>({});
+  linkedDriveFilesRef.current = linkedDriveFiles;
+
+  // Snapshot of last cloud-synced content per WorkspaceFile.id
+  const syncedContentByFileIdRef = useRef<Record<string, string>>(
+    Object.fromEntries(
+      files
+        .filter((f) => Boolean(linkedDriveFiles[f.id]))
+        .map((f) => [f.id, f.content])
+    )
+  );
+  const filesRef = useRef(files);
+  filesRef.current = files;
+
+  const handleImportDriveFile = useCallback(
+    (suggestedPath: string, content: string, driveMeta: LinkedDriveFileMeta) => {
+      const existing = files.find(
+        (f) => f.path.toLowerCase() === suggestedPath.toLowerCase()
+      );
+      if (existing) {
+        syncedContentByFileIdRef.current[existing.id] = content;
+        updateFileContent(existing.id, content);
+        setActiveFileId(existing.id);
+        setLinkedDriveFiles((prev) => ({ ...prev, [existing.id]: driveMeta }));
+      } else {
+        const created = createFile(suggestedPath, content);
+        syncedContentByFileIdRef.current[created.id] = content;
+        setLinkedDriveFiles((prev) => ({ ...prev, [created.id]: driveMeta }));
+      }
+      setProposal(null);
+      setEditorMode('code');
+    },
+    [files, updateFileContent, setActiveFileId, createFile, setLinkedDriveFiles]
+  );
+
+  const handleLinkWorkspaceFileToDrive = useCallback(
+    (workspaceFileId: string, driveMeta: LinkedDriveFileMeta) => {
+      const target = filesRef.current.find((f) => f.id === workspaceFileId);
+      if (target) {
+        syncedContentByFileIdRef.current[workspaceFileId] = target.content;
+      }
+      setLinkedDriveFiles((prev) => ({ ...prev, [workspaceFileId]: driveMeta }));
+    },
+    [setLinkedDriveFiles]
+  );
+
+  const [driveFolderPickerOpen, setDriveFolderPickerOpen] = useState(false);
+  const mountedDriveDirectoriesRef = useRef<MountedDriveDirectory[]>([]);
+  mountedDriveDirectoriesRef.current = mountedDriveDirectories;
+
+  const [driveConfirmRequest, setDriveConfirmRequest] =
+    useState<DriveConfirmRequest | null>(null);
+  const [driveConfirmBusy, setDriveConfirmBusy] = useState(false);
+
+  const syncTimersRef = useRef<Record<string, number>>({});
+  const activePushInFlightRef = useRef<Set<string>>(new Set());
+
+  const getDirtyFilesForMount = useCallback((mountRootPath: string) => {
+    const prefix = `${mountRootPath}/`;
+    return filesRef.current.filter((f) => {
+      if (!f.path.startsWith(prefix)) return false;
+      const synced = syncedContentByFileIdRef.current[f.id];
+      return synced === undefined || synced !== f.content;
+    });
+  }, []);
+
+  const pushMountChangesToDrive = useCallback(
+    async (mountRootPath: string, isBackgroundAutoSync: boolean) => {
+      const mount = mountedDriveDirectoriesRef.current.find(
+        (m) => m.mountRootPath === mountRootPath
+      );
+      if (!mount) return;
+      if (activePushInFlightRef.current.has(mountRootPath)) return;
+
+      const dirtyAtStart = getDirtyFilesForMount(mountRootPath);
+      if (dirtyAtStart.length === 0) {
+        setMountedDriveDirectories((prev) =>
+          prev.map((m) =>
+            m.mountRootPath === mountRootPath
+              ? { ...m, syncStatus: 'synced', pendingCount: 0, lastSyncError: undefined }
+              : m
+          )
+        );
+        return;
+      }
+
+      const token = await getAccessToken();
+      if (!token) {
+        setMountedDriveDirectories((prev) =>
+          prev.map((m) =>
+            m.mountRootPath === mountRootPath
+              ? {
+                  ...m,
+                  autoSync: false,
+                  syncStatus: 'error',
+                  lastSyncError: 'Sign in required',
+                }
+              : m
+          )
+        );
+        pushToast('Google Drive session expired. Sign in again to sync changes.', 'error');
+        return;
+      }
+
+      activePushInFlightRef.current.add(mountRootPath);
+      setMountedDriveDirectories((prev) =>
+        prev.map((m) =>
+          m.mountRootPath === mountRootPath
+            ? { ...m, syncStatus: 'syncing', lastSyncError: undefined }
+            : m
+        )
+      );
+
+      let pushedCount = 0;
+      const prefix = `${mountRootPath}/`;
+
+      try {
+        for (const fileSnapshot of dirtyAtStart) {
+          const currentFile =
+            filesRef.current.find((f) => f.id === fileSnapshot.id) || fileSnapshot;
+          const contentToPush = currentFile.content;
+          const linkedMeta = linkedDriveFilesRef.current[currentFile.id];
+
+          if (linkedMeta) {
+            const mime = linkedMeta.mimeType.startsWith('application/vnd.google-apps.')
+              ? 'text/markdown'
+              : inferMimeFromFilename(linkedMeta.driveFileName);
+            await updateDriveFileContent(token, linkedMeta.driveFileId, {
+              content: contentToPush,
+              mimeType: mime,
+            });
+          } else {
+            const relativeName = currentFile.path.startsWith(prefix)
+              ? currentFile.path.slice(prefix.length).replace(/\//g, '-')
+              : currentFile.path.split('/').pop() || currentFile.path;
+            const created = await uploadNewDriveFile(token, {
+              name: relativeName,
+              content: contentToPush,
+              mimeType: inferMimeFromFilename(relativeName),
+              parentId: mount.driveFolderId,
+            });
+            setLinkedDriveFiles((prev) => ({
+              ...prev,
+              [currentFile.id]: {
+                driveFileId: created.id,
+                driveFileName: created.name,
+                mimeType: created.mimeType,
+              },
+            }));
+          }
+
+          syncedContentByFileIdRef.current[currentFile.id] = contentToPush;
+          pushedCount += 1;
+        }
+
+        const remainingDirty = getDirtyFilesForMount(mountRootPath).length;
+        const mountedTotal = filesRef.current.filter((f) => f.path.startsWith(prefix)).length;
+        const syncTimestamp = new Date().toISOString();
+
+        setMountedDriveDirectories((prev) =>
+          prev.map((m) =>
+            m.mountRootPath === mountRootPath
+              ? {
+                  ...m,
+                  fileCount: mountedTotal,
+                  pendingCount: remainingDirty,
+                  syncStatus: remainingDirty > 0 ? 'pending' : 'synced',
+                  lastSyncedAt: syncTimestamp,
+                  lastAutoSyncedAt:
+                    isBackgroundAutoSync && pushedCount > 0 ? syncTimestamp : m.lastAutoSyncedAt,
+                  lastSyncError: undefined,
+                }
+              : m
+          )
+        );
+
+        if (isBackgroundAutoSync && pushedCount > 0) {
+          setLastDriveAutoSync({
+            timestamp: syncTimestamp,
+            folderName: mount.driveFolderName,
+            mountRootPath: mount.mountRootPath,
+            filesPushed: pushedCount,
+          });
+        }
+
+        if (!isBackgroundAutoSync && pushedCount > 0) {
+          pushToast(
+            `Pushed ${pushedCount} file${pushedCount === 1 ? '' : 's'} to Google Drive "${mount.driveFolderName}"`,
+            'success'
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Background Drive sync failed.';
+        setMountedDriveDirectories((prev) =>
+          prev.map((m) =>
+            m.mountRootPath === mountRootPath
+              ? { ...m, syncStatus: 'error', lastSyncError: msg }
+              : m
+          )
+        );
+        pushToast(`Drive sync error (${mount.mountRootPath}/): ${msg}`, 'error');
+      } finally {
+        activePushInFlightRef.current.delete(mountRootPath);
+      }
+    },
+    [getDirtyFilesForMount, pushToast]
+  );
+
+  // Watch workspace files & mounted directories to update dirty counts and run debounced auto-sync
+  useEffect(() => {
+    if (mountedDriveDirectories.length === 0) return;
+
+    setMountedDriveDirectories((prev) => {
+      let changed = false;
+      const next = prev.map((mount) => {
+        const prefix = `${mount.mountRootPath}/`;
+        const mountFiles = files.filter((f) => f.path.startsWith(prefix));
+        const dirty = mountFiles.filter((f) => {
+          const synced = syncedContentByFileIdRef.current[f.id];
+          return synced === undefined || synced !== f.content;
+        });
+
+        const nextPendingCount = dirty.length;
+        const nextStatus: DriveMountSyncStatus =
+          mount.syncStatus === 'syncing'
+            ? 'syncing'
+            : nextPendingCount > 0
+            ? mount.autoSync
+              ? 'pending'
+              : mount.syncStatus === 'error'
+              ? 'error'
+              : 'idle'
+            : mount.lastSyncedAt
+            ? 'synced'
+            : 'idle';
+
+        if (
+          mount.pendingCount !== nextPendingCount ||
+          mount.syncStatus !== nextStatus ||
+          mount.fileCount !== mountFiles.length
+        ) {
+          changed = true;
+          return {
+            ...mount,
+            fileCount: mountFiles.length,
+            pendingCount: nextPendingCount,
+            syncStatus: nextStatus,
+          };
+        }
+        return mount;
+      });
+      return changed ? next : prev;
+    });
+
+    for (const mount of mountedDriveDirectories) {
+      const existingTimer = syncTimersRef.current[mount.mountRootPath];
+      if (existingTimer) {
+        window.clearTimeout(existingTimer);
+        delete syncTimersRef.current[mount.mountRootPath];
+      }
+
+      if (!mount.autoSync || mount.syncStatus === 'syncing') continue;
+
+      const dirty = getDirtyFilesForMount(mount.mountRootPath);
+      if (dirty.length > 0) {
+        syncTimersRef.current[mount.mountRootPath] = window.setTimeout(() => {
+          delete syncTimersRef.current[mount.mountRootPath];
+          void pushMountChangesToDrive(mount.mountRootPath, true);
+        }, 1500);
+      }
+    }
+  }, [files, mountedDriveDirectories, getDirtyFilesForMount, pushMountChangesToDrive]);
+
+  useEffect(() => {
+    return () => {
+      for (const timerId of Object.values(syncTimersRef.current)) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, []);
+
+  const applyMountResult = useCallback(
+    (
+      folder: { id: string; name: string },
+      result: MountDriveFolderResult,
+      focusExplorer: boolean
+    ) => {
+      const existingByPath = new Map(files.map((f) => [f.path.toLowerCase(), f]));
+      const nextLinks: Record<string, LinkedDriveFileMeta> = {};
+
+      for (const item of result.imported) {
+        const match = existingByPath.get(item.workspacePath.toLowerCase());
+        const meta: LinkedDriveFileMeta = {
+          driveFileId: item.driveFile.id,
+          driveFileName: item.driveFile.name,
+          mimeType: item.driveFile.mimeType,
+        };
+        if (match) {
+          syncedContentByFileIdRef.current[match.id] = item.content;
+          updateFileContent(match.id, item.content);
+          nextLinks[match.id] = meta;
+        } else {
+          const created = createFile(item.workspacePath, item.content);
+          syncedContentByFileIdRef.current[created.id] = item.content;
+          nextLinks[created.id] = meta;
+        }
+      }
+
+      if (Object.keys(nextLinks).length > 0) {
+        setLinkedDriveFiles((prev) => ({ ...prev, ...nextLinks }));
+      }
+
+      setMountedDriveDirectories((prev) => {
+        const existingMount = prev.find((m) => m.mountRootPath === result.mountRootPath);
+        const mountEntry: MountedDriveDirectory = {
+          driveFolderId: folder.id,
+          driveFolderName: folder.name,
+          mountRootPath: result.mountRootPath,
+          fileCount: result.imported.length,
+          mountedAt: existingMount?.mountedAt || new Date().toISOString(),
+          autoSync: existingMount?.autoSync ?? false,
+          syncStatus: 'synced',
+          pendingCount: 0,
+          lastSyncedAt: new Date().toISOString(),
+          lastAutoSyncedAt: existingMount?.lastAutoSyncedAt,
+        };
+        const filtered = prev.filter((m) => m.mountRootPath !== result.mountRootPath);
+        return [mountEntry, ...filtered];
+      });
+
+      if (result.imported.length > 0 && focusExplorer) {
+        setLeftTab('files');
+        setDirectoryFocus({ path: result.mountRootPath, nonce: Date.now() });
+        setProposal(null);
+        setEditorMode('code');
+      }
+
+      const skippedNote =
+        result.skippedNames.length > 0
+          ? ` (${result.skippedNames.length} binary/unsupported skipped)`
+          : '';
+      const truncatedNote = result.truncated ? ' · capped at 25 files' : '';
+
+      if (result.imported.length === 0) {
+        pushToast(
+          `Mounted "${folder.name}" (${result.mountRootPath}/), no text or document files found${skippedNote}`,
+          'info'
+        );
+      } else {
+        pushToast(
+          `Mounted "${folder.name}" -> ${result.mountRootPath}/ (${result.imported.length} files${skippedNote}${truncatedNote})`,
+          'success'
+        );
+      }
+    },
+    [files, updateFileContent, createFile, pushToast]
+  );
+
+  const handleMountDriveFolder = useCallback(
+    (folder: { id: string; name: string }, result: MountDriveFolderResult) => {
+      applyMountResult(folder, result, true);
+    },
+    [applyMountResult]
+  );
+
+  const handleRefreshMountedDirectory = useCallback(
+    async (mount: MountedDriveDirectory) => {
+      const token = await getAccessToken();
+      if (!token) {
+        pushToast('Sign in to Google Drive again to sync mounted folders.', 'error');
+        return;
+      }
+      const result = await fetchMountableDriveFolderFiles(
+        token,
+        { id: mount.driveFolderId, name: mount.driveFolderName },
+        {
+          mountRootPath: mount.mountRootPath,
+          includeSubfolders: true,
+          maxDepth: 2,
+          maxFiles: 25,
+        }
+      );
+      applyMountResult(
+        { id: mount.driveFolderId, name: mount.driveFolderName },
+        result,
+        false
+      );
+    },
+    [applyMountResult, pushToast]
+  );
+
+  const handleToggleMountedAutoSync = useCallback(
+    (mountRootPath: string) => {
+      const target = mountedDriveDirectoriesRef.current.find(
+        (m) => m.mountRootPath === mountRootPath
+      );
+      if (!target) return;
+
+      if (target.autoSync) {
+        const timerId = syncTimersRef.current[mountRootPath];
+        if (timerId) {
+          window.clearTimeout(timerId);
+          delete syncTimersRef.current[mountRootPath];
+        }
+        setMountedDriveDirectories((prev) =>
+          prev.map((m) =>
+            m.mountRootPath === mountRootPath
+              ? { ...m, autoSync: false, syncStatus: m.pendingCount > 0 ? 'idle' : m.syncStatus }
+              : m
+          )
+        );
+        pushToast(`Paused background auto-sync for "${mountRootPath}/"`, 'info');
+        return;
+      }
+
+      const prefix = `${mountRootPath}/`;
+      const mountFiles = filesRef.current.filter((f) => f.path.startsWith(prefix));
+      const dirtyFiles = getDirtyFilesForMount(mountRootPath);
+
+      setDriveConfirmRequest({
+        title: 'Enable Background Auto-Sync to Google Drive?',
+        description: `While enabled, Kestrel will automatically push local edits inside "${mountRootPath}/" to overwrite matching files in Google Drive folder "${target.driveFolderName}" after 1.5s of inactivity.`,
+        affectedItems: mountFiles.slice(0, 10).map((f) => {
+          const linked = linkedDriveFilesRef.current[f.id];
+          const isDirty = dirtyFiles.some((d) => d.id === f.id);
+          return {
+            name: `${f.path}${isDirty ? ' (pending push)' : ''}`,
+            detail: linked
+              ? `Drive ID: ${linked.driveFileId}`
+              : `New file -> will upload to "${target.driveFolderName}"`,
+          };
+        }),
+        confirmLabel: 'Enable Auto-Sync',
+        tone: 'update',
+        onConfirm: async () => {
+          setMountedDriveDirectories((prev) =>
+            prev.map((m) =>
+              m.mountRootPath === mountRootPath
+                ? {
+                    ...m,
+                    autoSync: true,
+                    syncStatus: dirtyFiles.length > 0 ? 'pending' : 'synced',
+                  }
+                : m
+            )
+          );
+          pushToast(`Enabled background auto-sync for "${mountRootPath}/"`, 'success');
+          if (dirtyFiles.length > 0) {
+            await pushMountChangesToDrive(mountRootPath, true);
+          }
+        },
+      });
+    },
+    [getDirtyFilesForMount, pushMountChangesToDrive, pushToast]
+  );
+
+  const handlePushMountedDirectory = useCallback(
+    (mount: MountedDriveDirectory) => {
+      const dirtyFiles = getDirtyFilesForMount(mount.mountRootPath);
+      if (dirtyFiles.length === 0) return;
+
+      setDriveConfirmRequest({
+        title: 'Push Local Changes to Google Drive?',
+        description: `Overwrite or upload ${dirtyFiles.length} modified file${
+          dirtyFiles.length === 1 ? '' : 's'
+        } from "${mount.mountRootPath}/" to Google Drive folder "${mount.driveFolderName}"?`,
+        affectedItems: dirtyFiles.slice(0, 10).map((f) => {
+          const linked = linkedDriveFilesRef.current[f.id];
+          return {
+            name: f.path,
+            detail: linked
+              ? `Overwrite Drive ID: ${linked.driveFileId}`
+              : `Create in "${mount.driveFolderName}"`,
+          };
+        }),
+        confirmLabel: `Push ${dirtyFiles.length} File${dirtyFiles.length === 1 ? '' : 's'}`,
+        tone: 'update',
+        onConfirm: async () => {
+          await pushMountChangesToDrive(mount.mountRootPath, false);
+        },
+      });
+    },
+    [getDirtyFilesForMount, pushMountChangesToDrive]
+  );
+
+  const handleUnmountDirectory = useCallback(
+    (mountRootPath: string) => {
+      const timerId = syncTimersRef.current[mountRootPath];
+      if (timerId) {
+        window.clearTimeout(timerId);
+        delete syncTimersRef.current[mountRootPath];
+      }
+      setMountedDriveDirectories((prev) =>
+        prev.filter((m) => m.mountRootPath !== mountRootPath)
+      );
+      pushToast(`Unmounted cloud directory "${mountRootPath}/"`, 'info');
+    },
+    [pushToast]
   );
 
   // Real-time Workspace Test Runner state
@@ -279,8 +819,16 @@ export function WorkspaceView() {
   }, [setManagedAgentActivity]);
 
   const handleRunTestSuites = useCallback(
-    async (targetSuitePaths?: string[], filterPattern?: string) => {
+    async (
+      targetSuitePaths?: string[],
+      filterPattern?: string,
+      overrideFiles?: Array<{ path: string; content: string; language?: string }>
+    ) => {
       if (runningTests) return;
+
+      const sourceFilesPayload =
+        overrideFiles ||
+        files.map((f) => ({ path: f.path, content: f.content, language: f.language }));
 
       const controller = new AbortController();
       testAbortRef.current = controller;
@@ -308,6 +856,25 @@ export function WorkspaceView() {
             };
           }
         }
+        if (targetSet) {
+          for (const targetPath of targetSet) {
+            const suiteId = `suite:${targetPath}`;
+            if (!next[suiteId]) {
+              next[suiteId] = {
+                id: suiteId,
+                name: targetPath.split('/').pop() || targetPath,
+                filePath: targetPath,
+                kind: 'unit',
+                status: 'running',
+                passedCount: 0,
+                failedCount: 0,
+                skippedCount: 0,
+                tests: [],
+                logs: [],
+              };
+            }
+          }
+        }
         return next;
       });
 
@@ -330,7 +897,7 @@ export function WorkspaceView() {
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
           body: JSON.stringify({
-            files: files.map((f) => ({ path: f.path, content: f.content, language: f.language })),
+            files: sourceFilesPayload,
             targetSuitePaths,
             includeIntegritySuite,
             filterPattern,
@@ -558,6 +1125,186 @@ export function WorkspaceView() {
     pushToast(`Created test suite ${filePath}`, 'success');
   };
 
+  // Interactive Terminal & Build Command Runner state (isolated per project via keyed App viewport)
+  const [terminalEntries, setTerminalEntries] = useState<TerminalLogEntry[]>(() => [
+    {
+      id: `term-init-${Date.now()}`,
+      kind: 'system',
+      text: `Kestrel Isolated Sandbox · ${activeProject.name} (${activeProject.runtimeLabel}) — type "help" or click a build runner above.`,
+      timestamp: new Date().toISOString(),
+    },
+  ]);
+  const [terminalCwd, setTerminalCwd] = useState('');
+  const [terminalHistory, setTerminalHistory] = useState<string[]>([]);
+  const [terminalRunning, setTerminalRunning] = useState(false);
+  const [terminalLastExit, setTerminalLastExit] = useState<{
+    code: number | null;
+    durationMs: number | null;
+  }>({ code: null, durationMs: null });
+  const terminalAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      terminalAbortRef.current?.abort();
+    };
+  }, []);
+
+  const appendTerminalEntry = useCallback(
+    (entry: Omit<TerminalLogEntry, 'id' | 'timestamp'> & { timestamp?: string }) => {
+      setTerminalEntries((prev) => {
+        const next: TerminalLogEntry = {
+          id: `term-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: entry.timestamp || new Date().toISOString(),
+          ...entry,
+        };
+        const combined = [...prev, next];
+        return combined.length > 400 ? combined.slice(combined.length - 400) : combined;
+      });
+    },
+    []
+  );
+
+  const handleClearTerminal = useCallback(() => {
+    setTerminalEntries([]);
+    setTerminalLastExit({ code: null, durationMs: null });
+  }, []);
+
+  const handleStopTerminalCommand = useCallback(() => {
+    if (terminalAbortRef.current) {
+      terminalAbortRef.current.abort();
+      terminalAbortRef.current = null;
+    }
+    setTerminalRunning(false);
+    appendTerminalEntry({
+      kind: 'stderr',
+      text: '^C Process aborted by user.',
+    });
+    setTerminalLastExit({ code: 130, durationMs: null });
+  }, [appendTerminalEntry]);
+
+  const handleRunTerminalCommand = useCallback(
+    async (rawCommand: string) => {
+      const cmd = rawCommand.trim();
+      if (!cmd || terminalRunning) return;
+
+      setTerminalHistory((prev) => {
+        const filtered = prev.filter((item) => item !== cmd);
+        return [...filtered.slice(-49), cmd];
+      });
+
+      appendTerminalEntry({
+        kind: 'command',
+        text: cmd,
+        cwd: terminalCwd,
+      });
+
+      const controller = new AbortController();
+      terminalAbortRef.current = controller;
+      setTerminalRunning(true);
+
+      try {
+        const res = await fetch('/api/workspace/terminal/exec', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            command: cmd,
+            cwd: terminalCwd,
+            files: files.map((f) => ({ path: f.path, content: f.content, language: f.language })),
+            project: {
+              id: activeProject.id,
+              name: activeProject.name,
+              runtimeLabel: activeProject.runtimeLabel,
+              template: activeProject.template,
+              envVars: activeProject.envVars,
+            },
+          }),
+        });
+
+        if (!res.ok || !res.body) {
+          throw new Error(`Terminal runner returned HTTP ${res.status}`);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() || '';
+
+          for (const frame of frames) {
+            const line = frame
+              .split('\n')
+              .find((l) => l.startsWith('data:'));
+            if (!line) continue;
+            const rawJson = line.slice(5).trim();
+            if (!rawJson) continue;
+
+            let evt: {
+              type: string;
+              text?: string;
+              cwd?: string;
+              code?: number;
+              durationMs?: number;
+            };
+            try {
+              evt = JSON.parse(rawJson);
+            } catch {
+              continue;
+            }
+
+            if (evt.type === 'clear') {
+              setTerminalEntries([]);
+            } else if (evt.type === 'cwd' && typeof evt.cwd === 'string') {
+              setTerminalCwd(evt.cwd);
+            } else if (evt.type === 'stdout' && typeof evt.text === 'string') {
+              appendTerminalEntry({ kind: 'stdout', text: evt.text });
+            } else if (evt.type === 'stderr' && typeof evt.text === 'string') {
+              appendTerminalEntry({ kind: 'stderr', text: evt.text });
+            } else if (evt.type === 'exit') {
+              const code = typeof evt.code === 'number' ? evt.code : 0;
+              const durationMs = typeof evt.durationMs === 'number' ? evt.durationMs : 0;
+              setTerminalLastExit({ code, durationMs });
+              appendTerminalEntry({
+                kind: 'status',
+                text: `Exited with code ${code}`,
+                exitCode: code,
+                durationMs,
+              });
+            }
+          }
+        }
+      } catch (err: unknown) {
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        if (!isAbort) {
+          const msg = err instanceof Error ? err.message : 'Terminal execution failed.';
+          appendTerminalEntry({ kind: 'stderr', text: msg });
+          setTerminalLastExit({ code: 1, durationMs: null });
+          pushToast(msg, 'error');
+        }
+      } finally {
+        terminalAbortRef.current = null;
+        setTerminalRunning(false);
+      }
+    },
+    [
+      terminalRunning,
+      terminalCwd,
+      files,
+      activeProject.id,
+      activeProject.name,
+      activeProject.runtimeLabel,
+      activeProject.template,
+      activeProject.envVars,
+      appendTerminalEntry,
+      pushToast,
+    ]
+  );
+
   const handleFixTestFailureWithAgent = (
     suite: WorkspaceTestSuite,
     testCase: WorkspaceTestCaseResult
@@ -686,6 +1433,52 @@ export function WorkspaceView() {
     return set;
   }, [files, latestCheckpoint]);
 
+  const sourceCandidatesForTests = useMemo<TestGenSourceCandidate[]>(() => {
+    const baseFiles = latestCheckpoint?.files || {};
+    return files
+      .filter((f) => !isWorkspaceTestPath(f.path))
+      .filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(f.path))
+      .map((f) => {
+        const hasBase = f.path in baseFiles;
+        const baseContent = hasBase ? baseFiles[f.path] : '';
+        const isNew = Boolean(latestCheckpoint) && !hasBase;
+        const isModified = Boolean(latestCheckpoint) ? baseContent !== f.content : false;
+
+        if (!isModified && !isNew) {
+          return {
+            file: f,
+            isModified: false,
+            isNew: false,
+            addedLines: 0,
+            removedLines: 0,
+            diffSummary: '',
+          };
+        }
+
+        const diff = computeLineDiff(baseContent, f.content);
+        const addedLines = diff.filter((d) => d.type === 'added').length;
+        const removedLines = diff.filter((d) => d.type === 'removed').length;
+        const changedLines = diff
+          .filter((d) => d.type !== 'same')
+          .slice(0, 80)
+          .map((d) => `${d.type === 'added' ? '+' : '-'} ${d.text}`)
+          .join('\n');
+
+        return {
+          file: f,
+          isModified: true,
+          isNew,
+          addedLines,
+          removedLines,
+          diffSummary: changedLines,
+        };
+      })
+      .sort((a, b) => {
+        if (a.isModified !== b.isModified) return a.isModified ? -1 : 1;
+        return a.file.path.localeCompare(b.file.path);
+      });
+  }, [files, latestCheckpoint]);
+
   const checkpointDiff = useMemo(() => {
     const base = latestCheckpoint?.files[activeFile.path] ?? '';
     return computeLineDiff(base, activeFile.content);
@@ -734,6 +1527,67 @@ export function WorkspaceView() {
         latencyMs: data.latencyMs,
         totalTokens: data.totalTokens,
         model: resolvedModel,
+      });
+
+      const quickTurnId = `turn-qa-${Date.now()}`;
+      const quickNow = new Date().toISOString();
+      const quickNodes = [
+        {
+          id: `${quickTurnId}-prompt`,
+          hopIndex: 0,
+          kind: 'user_prompt' as const,
+          title: `Quick Action: ${action}`,
+          status: 'completed' as const,
+          summary: `${action} on ${activeFile.path}`,
+          filePath: activeFile.path,
+          model: resolvedModel,
+          timestamp: quickNow,
+        },
+        ...(data.thoughtSummary
+          ? [
+              {
+                id: `${quickTurnId}-reasoning-0`,
+                hopIndex: 0,
+                kind: 'reasoning' as const,
+                title: 'Reasoning',
+                status: 'completed' as const,
+                summary: String(data.thoughtSummary).slice(0, 140),
+                detail: String(data.thoughtSummary),
+                model: resolvedModel,
+                timestamp: quickNow,
+              },
+            ]
+          : []),
+        {
+          id: `${quickTurnId}-output-0`,
+          hopIndex: 0,
+          kind: 'model_output' as const,
+          title: data.proposedCode ? 'Proposed Code Edit' : 'Analysis Output',
+          status: 'completed' as const,
+          summary: (data.summary || data.text || `${action} completed`).slice(0, 140),
+          detail: data.text || data.summary,
+          filePath: activeFile.path,
+          model: resolvedModel,
+          durationMs: data.latencyMs,
+          tokens: data.totalTokens,
+          timestamp: quickNow,
+        },
+      ];
+      addAgentExecutionTurn({
+        id: quickTurnId,
+        threadId: activeThread.id,
+        turnNumber: agentExecutionTurns.length + 1,
+        prompt: `Quick Action (${action}) on ${activeFile.path}`,
+        attachedFilePath: activeFile.path,
+        model: resolvedModel,
+        interactionId: data.interactionId,
+        source: 'quick-action',
+        status: 'completed',
+        startedAt: quickNow,
+        finishedAt: quickNow,
+        latencyMs: data.latencyMs,
+        totalTokens: data.totalTokens,
+        nodes: quickNodes,
       });
 
       recordTrace({
@@ -956,12 +1810,12 @@ export function WorkspaceView() {
         }}
       />
 
-      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[308px_minmax(0,1fr)_400px] bg-[#0B0D11] overflow-hidden">
-        {/* LEFT RAIL: Files / Tasks / Tests / Checkpoints / Skills & MCP */}
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[336px_minmax(0,1fr)_400px] bg-[#0B0D11] overflow-hidden">
+        {/* LEFT RAIL: Files / Tasks / Tests / Git / Drive / Skills */}
         <aside className="flex flex-col bg-[#12151B] border-r border-[#242A35] min-h-0 overflow-hidden">
         {/* Segmented Tabs */}
         <div className="p-2 border-b border-[#242A35]">
-          <div className="grid grid-cols-5 gap-0.5 p-0.5 rounded-md bg-[#0B0D11] border border-[#242A35]">
+          <div className="grid grid-cols-6 gap-0.5 p-0.5 rounded-md bg-[#0B0D11] border border-[#242A35]">
             <button
               type="button"
               onClick={() => setLeftTab('files')}
@@ -1029,6 +1883,18 @@ export function WorkspaceView() {
             </button>
             <button
               type="button"
+              onClick={() => setLeftTab('drive')}
+              title="Google Drive Explorer & Workspace Sync"
+              className={`px-1 py-1.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                leftTab === 'drive'
+                  ? 'bg-[#181C24] text-[#F1F5F9]'
+                  : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+              }`}
+            >
+              Drive
+            </button>
+            <button
+              type="button"
               onClick={() => setLeftTab('skills')}
               className={`px-1 py-1.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 leftTab === 'skills'
@@ -1059,6 +1925,11 @@ export function WorkspaceView() {
             exportingZip={exportingZip}
             onOpenWorkspaceSettings={() => setSettingsModalOpen(true)}
             onResetWorkspace={resetPlatformState}
+            onOpenDriveFolderPicker={() => setDriveFolderPickerOpen(true)}
+            mountedDriveCount={mountedDriveDirectories.length}
+            mountedDirectories={mountedDriveDirectories}
+            onToggleMountedAutoSync={handleToggleMountedAutoSync}
+            onPushMountedDirectory={handlePushMountedDirectory}
           />
         )}
 
@@ -1269,6 +2140,28 @@ export function WorkspaceView() {
           </div>
         )}
 
+        {/* TAB: GOOGLE DRIVE */}
+        {leftTab === 'drive' && (
+          <GoogleDrivePanel
+            activeFile={activeFile}
+            linkedDriveFiles={linkedDriveFiles}
+            mountedDirectories={mountedDriveDirectories}
+            onOpenFolderPicker={() => setDriveFolderPickerOpen(true)}
+            onRefreshMountedDirectory={handleRefreshMountedDirectory}
+            onToggleMountedAutoSync={handleToggleMountedAutoSync}
+            onPushMountedDirectory={handlePushMountedDirectory}
+            onFocusMountedDirectory={(mountRootPath) => {
+              setLeftTab('files');
+              setDirectoryFocus({ path: mountRootPath, nonce: Date.now() });
+            }}
+            onUnmountDirectory={handleUnmountDirectory}
+            onImportDriveFile={handleImportDriveFile}
+            onLinkWorkspaceFileToDrive={handleLinkWorkspaceFileToDrive}
+            onExportWorkspaceSnapshot={exportPlatformSnapshot}
+            onPushToast={pushToast}
+          />
+        )}
+
         {/* TAB: SKILLS, RULES & MCP */}
         {leftTab === 'skills' && (
           <div className="flex-1 overflow-y-auto p-3 space-y-4">
@@ -1465,7 +2358,16 @@ export function WorkspaceView() {
             }}
           />
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <DriveAutoSyncHeaderBadge
+              mountedDirectories={mountedDriveDirectories}
+              lastAutoSync={lastDriveAutoSync}
+              onOpenDriveTab={() => setLeftTab('drive')}
+              onOpenFolderPicker={() => setDriveFolderPickerOpen(true)}
+              onToggleMountedAutoSync={handleToggleMountedAutoSync}
+              onPushMountedDirectory={handlePushMountedDirectory}
+            />
+
             <button
               type="button"
               onClick={() => setSettingsModalOpen(true)}
@@ -1531,6 +2433,38 @@ export function WorkspaceView() {
               >
                 <History className="w-3 h-3" />
                 <span>History ({checkpoints.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditorMode('terminal')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  editorMode === 'terminal'
+                    ? 'bg-[#181C24] text-[#F1F5F9]'
+                    : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                }`}
+              >
+                <Terminal className="w-3 h-3" />
+                <span>Terminal</span>
+                {terminalRunning && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#3B82F6] animate-pulse" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditorMode('graph')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  editorMode === 'graph'
+                    ? 'bg-[#181C24] text-[#F1F5F9]'
+                    : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                }`}
+              >
+                <GitFork className="w-3 h-3" />
+                <span>
+                  Graph{agentExecutionTurns.length > 0 ? ` (${agentExecutionTurns.length})` : ''}
+                </span>
+                {agentExecutionTurns.some((t) => t.status === 'running') && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#3B82F6] animate-pulse" />
+                )}
               </button>
             </div>
           </div>
@@ -1681,9 +2615,46 @@ export function WorkspaceView() {
           </div>
         )}
 
-        {/* Code Editor, Checkpoint Diff, or Full Git History View */}
+        {/* Code Editor, Checkpoint Diff, Git History, Interactive Terminal, or Execution Graph */}
         <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
-          {editorMode === 'history' ? (
+          {editorMode === 'graph' ? (
+            <AgentExecutionGraph
+              turns={agentExecutionTurns}
+              activeThreadId={activeThread.id}
+              focusedTurnId={focusedGraphTurnId}
+              onSelectTurnFocus={setFocusedGraphTurnId}
+              onOpenFileInEditor={(filePath) => {
+                const match = files.find((f) => f.path === filePath);
+                if (match) {
+                  setActiveFileId(match.id);
+                  setProposal(null);
+                  setEditorMode('code');
+                } else {
+                  pushToast(`File ${filePath} is not in workspace`, 'info');
+                }
+              }}
+              onOpenTestRunner={() => setLeftTab('tests')}
+              onOpenTerminal={() => setEditorMode('terminal')}
+              onDispatchPrompt={(prompt) => {
+                setQueuedChatPrompt({ nonce: Date.now(), prompt });
+              }}
+              onClearGraph={clearAgentExecutionTurns}
+            />
+          ) : editorMode === 'terminal' ? (
+            <TerminalRunner
+              project={activeProject}
+              files={files}
+              entries={terminalEntries}
+              cwd={terminalCwd}
+              commandHistory={terminalHistory}
+              running={terminalRunning}
+              lastExitCode={terminalLastExit.code}
+              lastDurationMs={terminalLastExit.durationMs}
+              onRunCommand={handleRunTerminalCommand}
+              onStopCommand={handleStopTerminalCommand}
+              onClear={handleClearTerminal}
+            />
+          ) : editorMode === 'history' ? (
             <GitHistoryView
               selectedCheckpointId={selectedCheckpointId}
               onSelectCheckpointId={setSelectedCheckpointId}
@@ -1831,7 +2802,30 @@ export function WorkspaceView() {
       {/* RIGHT PANEL: Multi-turn Gemini Coding Agent Chat */}
       <AgentChatPanel
         queuedTask={queuedTask}
+        queuedChatPrompt={queuedChatPrompt}
         onTaskSettled={handleTaskSettled}
+        sourceCandidates={sourceCandidatesForTests}
+        testSuites={testSuites}
+        runningTests={runningTests}
+        onRunTestSuites={(paths, overrideFiles) =>
+          handleRunTestSuites(paths, undefined, overrideFiles)
+        }
+        onOpenFileInEditor={(filePath) => {
+          const match = files.find((f) => f.path === filePath);
+          if (match) {
+            setActiveFileId(match.id);
+            setProposal(null);
+            setEditorMode('code');
+          } else {
+            pushToast(`File ${filePath} is not in workspace`, 'info');
+          }
+        }}
+        onOpenTestsTab={() => setLeftTab('tests')}
+        onFixTestFailure={handleFixTestFailureWithAgent}
+        onOpenGraph={(turnId) => {
+          setFocusedGraphTurnId(turnId || null);
+          setEditorMode('graph');
+        }}
         onOpenHistory={(cpId) => {
           if (cpId) {
             setSelectedCheckpointId(cpId);
@@ -1861,6 +2855,39 @@ export function WorkspaceView() {
           onExportJsonSnapshot={handleExportSnapshot}
         />
       )}
+
+      {/* Google Drive Folder Picker Modal */}
+      {driveFolderPickerOpen && (
+        <DriveFolderPickerModal
+          onClose={() => setDriveFolderPickerOpen(false)}
+          onMountFolder={handleMountDriveFolder}
+          onPushToast={pushToast}
+        />
+      )}
+
+      {/* Explicit Confirmation Dialog for Drive Auto-Sync / Push Mutations */}
+      <DriveConfirmDialog
+        request={driveConfirmRequest}
+        busy={driveConfirmBusy}
+        onCancel={() => {
+          if (!driveConfirmBusy) setDriveConfirmRequest(null);
+        }}
+        onProceed={async () => {
+          if (!driveConfirmRequest || driveConfirmBusy) return;
+          setDriveConfirmBusy(true);
+          try {
+            await driveConfirmRequest.onConfirm();
+            setDriveConfirmRequest(null);
+          } catch (err) {
+            pushToast(
+              err instanceof Error ? err.message : 'Google Drive operation failed.',
+              'error'
+            );
+          } finally {
+            setDriveConfirmBusy(false);
+          }
+        }}
+      />
     </div>
   );
 }

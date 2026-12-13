@@ -6,7 +6,9 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
 import * as Y from 'yjs';
-import { runWorkspaceTestSuites } from './serverTestRunner';
+import * as esbuild from 'esbuild';
+import { isWorkspaceTestFile, runWorkspaceTestSuites } from './serverTestRunner';
+import { executeWorkspaceTerminalCommand } from './serverCommandRunner';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -248,15 +250,571 @@ app.post('/api/tokens/count', async (req, res) => {
   }
 });
 
-// 1. Multi-turn streaming Gemini chatbot via Interactions API
+const WORKSPACE_AGENT_TOOLS = [
+  {
+    type: 'function',
+    name: 'list_workspace_files',
+    description:
+      'List all files in the active isolated project workspace with their language and line count.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    type: 'function',
+    name: 'read_workspace_file',
+    description:
+      'Read the full source code of a specific file in the active project workspace.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Workspace-relative path of the file to read (e.g., src/agent.ts).',
+        },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'search_workspace',
+    description:
+      'Search across all workspace files for a symbol name, import, or text pattern.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Case-insensitive substring or symbol to search for.',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'run_workspace_tests',
+    description:
+      'Execute unit tests and SDK integrity checks across the active workspace in real time.',
+    parameters: {
+      type: 'object',
+      properties: {
+        filterPattern: {
+          type: 'string',
+          description: 'Optional test name substring filter.',
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    name: 'run_workspace_command',
+    description:
+      'Run a sandboxed build, typecheck, lint, or inspect command (e.g. "npm run build", "npx tsc --noEmit", "npm run lint", "ls") against the active workspace.',
+    parameters: {
+      type: 'object',
+      properties: {
+        command: {
+          type: 'string',
+          description: 'Command to run in the isolated project sandbox.',
+        },
+      },
+      required: ['command'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'generate_unit_tests',
+    description:
+      'Generate runnable Vitest unit test suites for one or more modified or target workspace source files.',
+    parameters: {
+      type: 'object',
+      properties: {
+        paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'List of workspace-relative source file paths to generate unit tests for.',
+        },
+      },
+    },
+  },
+];
+
+interface SanitizedWorkspaceFile {
+  path: string;
+  content: string;
+  language?: string;
+}
+
+interface TestGenerationTargetInput {
+  path: string;
+  content: string;
+  language?: string;
+  diffSummary?: string;
+  isNew?: boolean;
+  addedLines?: number;
+  removedLines?: number;
+  existingTestPath?: string;
+  existingTestContent?: string;
+}
+
+interface GeneratedUnitTestSuitePayload {
+  sourcePath: string;
+  testPath: string;
+  rationale: string;
+  testCasesCovered: string[];
+  testCode: string;
+  syntaxValid: boolean;
+  syntaxError?: string;
+  isUpdate: boolean;
+}
+
+function deriveCompanionTestPath(sourcePath: string): string {
+  const clean = sourcePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (isWorkspaceTestFile(clean)) return clean;
+  if (/\.(tsx|jsx|ts|js|mjs|cjs)$/i.test(clean)) {
+    return clean.replace(/\.(tsx|jsx|ts|js|mjs|cjs)$/i, '.test.$1');
+  }
+  return `${clean}.test.ts`;
+}
+
+function validateGeneratedTestSyntax(
+  testPath: string,
+  code: string
+): { syntaxValid: boolean; syntaxError?: string } {
+  try {
+    const loader = testPath.endsWith('.tsx')
+      ? 'tsx'
+      : testPath.endsWith('.jsx')
+      ? 'jsx'
+      : testPath.endsWith('.js') || testPath.endsWith('.mjs') || testPath.endsWith('.cjs')
+      ? 'js'
+      : 'ts';
+    esbuild.transformSync(code, {
+      loader,
+      format: 'cjs',
+      target: 'node20',
+    });
+    return { syntaxValid: true };
+  } catch (err) {
+    return {
+      syntaxValid: false,
+      syntaxError: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function generateUnitTestsWithGemini(params: {
+  ai: GoogleGenAI;
+  model: string;
+  targets: TestGenerationTargetInput[];
+  allFiles: SanitizedWorkspaceFile[];
+}): Promise<{
+  summary: string;
+  suites: GeneratedUnitTestSuitePayload[];
+  thoughtSummary: string;
+  interactionId?: string;
+  totalTokens?: number;
+}> {
+  const { ai, model, targets, allFiles } = params;
+  const workspaceMap = new Map(allFiles.map((f) => [f.path, f.content]));
+
+  const targetBlocks = targets
+    .map((t, idx) => {
+      const testPath = t.existingTestPath || deriveCompanionTestPath(t.path);
+      const existingTest =
+        typeof t.existingTestContent === 'string'
+          ? t.existingTestContent
+          : workspaceMap.get(testPath);
+
+      const sections = [
+        `### Target ${idx + 1}: ${t.path}`,
+        `Target Companion Test Path: ${testPath}`,
+        `Change Status: ${t.isNew ? 'New file' : 'Modified file'}${
+          typeof t.addedLines === 'number' || typeof t.removedLines === 'number'
+            ? ` (+${t.addedLines ?? 0} / -${t.removedLines ?? 0} lines)`
+            : ''
+        }`,
+      ];
+      if (t.diffSummary && t.diffSummary.trim()) {
+        sections.push(`Recent Diff Context:\n\`\`\`diff\n${t.diffSummary.slice(0, 6000)}\n\`\`\``);
+      }
+      sections.push(`Current Source Content (${t.path}):\n\`\`\`\n${t.content.slice(0, 14000)}\n\`\`\``);
+      if (existingTest) {
+        sections.push(
+          `Existing Test File (${testPath}) — preserve or extend existing passing assertions where relevant:\n\`\`\`\n${existingTest.slice(0, 8000)}\n\`\`\``
+        );
+      }
+      return sections.join('\n\n');
+    })
+    .join('\n\n---\n\n');
+
+  const fileList = allFiles
+    .slice(0, 60)
+    .map((f) => f.path)
+    .join(', ');
+
+  const responseSchema = {
+    type: 'object',
+    properties: {
+      summary: {
+        type: 'string',
+        description: 'Concise engineering summary of the generated test coverage.',
+      },
+      generatedSuites: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            sourcePath: { type: 'string' },
+            testPath: { type: 'string' },
+            rationale: { type: 'string' },
+            testCasesCovered: {
+              type: 'array',
+              items: { type: 'string' },
+            },
+            testCode: { type: 'string' },
+          },
+          required: ['sourcePath', 'testPath', 'rationale', 'testCasesCovered', 'testCode'],
+        },
+      },
+    },
+    required: ['summary', 'generatedSuites'],
+  };
+
+  const interaction: any = await ai.interactions.create({
+    model,
+    system_instruction:
+      'You are Kestrel Unit Test Architect. Generate crisp, deterministic, immediately runnable TypeScript Vitest unit test suites tailored to Kestrel’s sandboxed Node test runner.\n' +
+      'STRICT SANDBOX RULES:\n' +
+      '1. Import test primitives from "vitest": import { describe, it, expect, vi, beforeEach } from "vitest";\n' +
+      '2. Import tested symbols using accurate relative paths from testPath to sourcePath (for example, "./agent" when src/agent.test.ts tests src/agent.ts).\n' +
+      '3. The sandbox resolves relative workspace imports (.ts, .tsx, .js, .json), "vitest", "node:assert", and automatically mocks "@google/genai". It does NOT have third-party UI/runtime packages like "react", "lucide-react", "express", or DOM globals (window/document) unless mocked with vi.mock(...) or stubbed.\n' +
+      '4. Prefer testing pure exported functions, state reducers, parsers, validators, and business logic directly; use vi.mock(...) for any external package dependencies imported by the target module.\n' +
+      '5. Focus coverage on the changed/modified lines shown in diff context as well as edge cases and error handling.\n' +
+      '6. Return valid raw TypeScript/TSX code in testCode with NO markdown fences.',
+    input:
+      `Workspace files: ${fileList || targets.map((t) => t.path).join(', ')}\n\n` +
+      `Generate one runnable unit test suite per target file below:\n\n${targetBlocks}`,
+    response_format: responseSchema,
+    store: false,
+  });
+
+  const extracted = extractInteractionDetails(interaction);
+  const parsed = JSON.parse(extracted.text || '{}') as {
+    summary?: string;
+    generatedSuites?: Array<{
+      sourcePath?: string;
+      testPath?: string;
+      rationale?: string;
+      testCasesCovered?: string[];
+      testCode?: string;
+    }>;
+  };
+
+  const rawSuites = Array.isArray(parsed.generatedSuites) ? parsed.generatedSuites : [];
+  const suites: GeneratedUnitTestSuitePayload[] = rawSuites.map((s, i) => {
+    const fallbackSource = targets[i]?.path || targets[0]?.path || 'src/index.ts';
+    const sourcePath = (s.sourcePath || fallbackSource).replace(/^\/+/, '');
+    const testPath = (s.testPath || deriveCompanionTestPath(sourcePath)).replace(/^\/+/, '');
+    const cleanedCode = String(s.testCode || '')
+      .replace(/^```[a-zA-Z]*\n/, '')
+      .replace(/\n```$/, '')
+      .trim();
+    const syntax = validateGeneratedTestSyntax(testPath, cleanedCode);
+    const isUpdate = workspaceMap.has(testPath);
+
+    return {
+      sourcePath,
+      testPath,
+      rationale: s.rationale || `Covers unit behavior and edge cases for ${sourcePath}`,
+      testCasesCovered: Array.isArray(s.testCasesCovered)
+        ? s.testCasesCovered.map(String).filter(Boolean)
+        : [],
+      testCode: cleanedCode,
+      syntaxValid: syntax.syntaxValid,
+      syntaxError: syntax.syntaxError,
+      isUpdate,
+    };
+  });
+
+  return {
+    summary: parsed.summary || `Generated ${suites.length} unit test suite(s).`,
+    suites,
+    thoughtSummary: extracted.thoughtSummary,
+    interactionId: extracted.interactionId,
+    totalTokens: extracted.totalTokens,
+  };
+}
+
+async function executeWorkspaceAgentTool(
+  toolName: string,
+  args: Record<string, unknown>,
+  workspaceFiles: SanitizedWorkspaceFile[],
+  projectMeta?: {
+    id?: string;
+    name?: string;
+    runtimeLabel?: string;
+    template?: string;
+    envVars?: Array<{ key: string; value: string; isSecret?: boolean }>;
+  },
+  aiClient?: GoogleGenAI,
+  activeModel?: string
+): Promise<{ result: string; preview: string; isError: boolean; filePath?: string }> {
+  const norm = (p: string) => p.replace(/\\/g, '/').replace(/^\/+/, '');
+
+  if (toolName === 'list_workspace_files') {
+    const rows = workspaceFiles.map((f) => ({
+      path: f.path,
+      language: f.language || 'text',
+      lines: f.content.split('\n').length,
+      bytes: Buffer.byteLength(f.content, 'utf8'),
+    }));
+    const preview = rows
+      .slice(0, 12)
+      .map((r) => `${r.path} (${r.lines}L)`)
+      .join('\n');
+    return {
+      result: JSON.stringify({ count: rows.length, files: rows }),
+      preview: `${rows.length} files:\n${preview}`,
+      isError: false,
+    };
+  }
+
+  if (toolName === 'read_workspace_file') {
+    const requested = typeof args.path === 'string' ? norm(args.path.trim()) : '';
+    if (!requested) {
+      return {
+        result: JSON.stringify({ error: 'Missing required "path" argument.' }),
+        preview: 'Missing file path argument',
+        isError: true,
+      };
+    }
+    const match =
+      workspaceFiles.find((f) => norm(f.path) === requested) ||
+      workspaceFiles.find((f) => norm(f.path).toLowerCase() === requested.toLowerCase()) ||
+      workspaceFiles.find((f) => norm(f.path).endsWith(`/${requested}`));
+    if (!match) {
+      return {
+        result: JSON.stringify({
+          error: `File "${requested}" not found. Available files: ${workspaceFiles
+            .map((f) => f.path)
+            .slice(0, 15)
+            .join(', ')}`,
+        }),
+        preview: `File not found: ${requested}`,
+        isError: true,
+      };
+    }
+    const lines = match.content.split('\n').length;
+    const clipped =
+      match.content.length > 24000
+        ? match.content.slice(0, 24000) + '\n... [truncated]'
+        : match.content;
+    return {
+      result: JSON.stringify({ path: match.path, lines, content: clipped }),
+      preview: `Read ${match.path} (${lines} lines)`,
+      isError: false,
+      filePath: match.path,
+    };
+  }
+
+  if (toolName === 'search_workspace') {
+    const query = typeof args.query === 'string' ? args.query.trim() : '';
+    if (!query) {
+      return {
+        result: JSON.stringify({ error: 'Missing search query.' }),
+        preview: 'Missing search query',
+        isError: true,
+      };
+    }
+    const lowerQ = query.toLowerCase();
+    const matches: Array<{ path: string; line: number; text: string }> = [];
+    for (const f of workspaceFiles) {
+      const lines = f.content.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].toLowerCase().includes(lowerQ)) {
+          matches.push({ path: f.path, line: i + 1, text: lines[i].trim().slice(0, 180) });
+          if (matches.length >= 25) break;
+        }
+      }
+      if (matches.length >= 25) break;
+    }
+    const preview =
+      matches.length > 0
+        ? `${matches.length} match(es):\n` +
+          matches
+            .slice(0, 8)
+            .map((m) => `${m.path}:${m.line}: ${m.text}`)
+            .join('\n')
+        : `No matches found for "${query}"`;
+    return {
+      result: JSON.stringify({ query, count: matches.length, matches }),
+      preview,
+      isError: false,
+      filePath: matches[0]?.path,
+    };
+  }
+
+  if (toolName === 'run_workspace_tests') {
+    const filterPattern = typeof args.filterPattern === 'string' ? args.filterPattern : '';
+    const testLines: string[] = [];
+    let summary: {
+      passed: number;
+      failed: number;
+      skipped: number;
+      totalTests: number;
+      durationMs: number;
+    } = { passed: 0, failed: 0, skipped: 0, totalTests: 0, durationMs: 0 };
+
+    await runWorkspaceTestSuites(
+      { files: workspaceFiles, includeIntegritySuite: true, filterPattern },
+      (ev) => {
+        if (ev.type === 'test-result') {
+          const icon = ev.status === 'passed' ? '✓' : ev.status === 'failed' ? '✖' : '○';
+          testLines.push(`${icon} ${ev.title}${ev.error ? ` — ${ev.error}` : ''}`);
+        } else if (ev.type === 'run-complete') {
+          summary = {
+            passed: ev.passed,
+            failed: ev.failed,
+            skipped: ev.skipped,
+            totalTests: ev.totalTests,
+            durationMs: ev.durationMs,
+          };
+        }
+      },
+      () => false
+    );
+
+    return {
+      result: JSON.stringify({ ...summary, results: testLines.slice(0, 30) }),
+      preview: `${summary.passed} passed, ${summary.failed} failed (${summary.durationMs}ms)\n${testLines
+        .slice(0, 8)
+        .join('\n')}`,
+      isError: summary.failed > 0,
+    };
+  }
+
+  if (toolName === 'run_workspace_command') {
+    const command = typeof args.command === 'string' ? args.command.trim() : '';
+    if (!command) {
+      return {
+        result: JSON.stringify({ error: 'Command string is required.' }),
+        preview: 'Empty command',
+        isError: true,
+      };
+    }
+    const stdoutLines: string[] = [];
+    const stderrLines: string[] = [];
+    let exitCode = 0;
+
+    await executeWorkspaceTerminalCommand(
+      {
+        command: command.slice(0, 500),
+        files: workspaceFiles,
+        project: projectMeta,
+      },
+      (ev) => {
+        if (ev.type === 'stdout') stdoutLines.push(ev.text);
+        else if (ev.type === 'stderr') stderrLines.push(ev.text);
+        else if (ev.type === 'exit') exitCode = ev.code;
+      }
+    );
+
+    const combined = [...stdoutLines, ...stderrLines].join('\n').slice(0, 6000);
+    return {
+      result: JSON.stringify({
+        command,
+        exitCode,
+        stdout: stdoutLines.join('\n').slice(0, 4000),
+        stderr: stderrLines.join('\n').slice(0, 2000),
+      }),
+      preview: `$ ${command} -> exit ${exitCode}\n${combined.slice(0, 500)}`,
+      isError: exitCode !== 0,
+    };
+  }
+
+  if (toolName === 'generate_unit_tests') {
+    if (!aiClient) {
+      return {
+        result: JSON.stringify({ error: 'Gemini client unavailable for test generation.' }),
+        preview: 'Gemini client unavailable',
+        isError: true,
+      };
+    }
+    const requestedPaths = Array.isArray(args.paths)
+      ? args.paths.filter((p): p is string => typeof p === 'string').map((p) => norm(p))
+      : [];
+    const targetFiles = (
+      requestedPaths.length > 0
+        ? workspaceFiles.filter((f) => requestedPaths.includes(norm(f.path)))
+        : workspaceFiles.filter((f) => !isWorkspaceTestFile(f.path)).slice(0, 3)
+    ).slice(0, 5);
+
+    if (targetFiles.length === 0) {
+      return {
+        result: JSON.stringify({ error: 'No matching source files found to generate unit tests for.' }),
+        preview: 'No matching source files found',
+        isError: true,
+      };
+    }
+
+    const gen = await generateUnitTestsWithGemini({
+      ai: aiClient,
+      model: resolveModel(activeModel, 'gemini-4-hydrogen'),
+      targets: targetFiles.map((f) => ({
+        path: f.path,
+        content: f.content,
+        language: f.language,
+      })),
+      allFiles: workspaceFiles,
+    });
+
+    return {
+      result: JSON.stringify({
+        summary: gen.summary,
+        suites: gen.suites.map((s) => ({
+          sourcePath: s.sourcePath,
+          testPath: s.testPath,
+          syntaxValid: s.syntaxValid,
+          syntaxError: s.syntaxError,
+          testCasesCovered: s.testCasesCovered,
+          testCode: s.testCode,
+        })),
+      }),
+      preview: `Generated ${gen.suites.length} test suite(s): ${gen.suites
+        .map((s) => `${s.testPath}${s.syntaxValid ? '' : ' (syntax warning)'}`)
+        .join(', ')}`,
+      isError: false,
+      filePath: gen.suites[0]?.testPath,
+    };
+  }
+
+  return {
+    result: JSON.stringify({ error: `Unknown workspace tool "${toolName}"` }),
+    preview: `Unknown tool: ${toolName}`,
+    isError: true,
+  };
+}
+
+// 1. Multi-turn streaming Gemini agent via Interactions API (with Workspace tool calling)
 app.post('/api/chat/stream', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
+  let aborted = false;
+  req.on('close', () => {
+    aborted = true;
+  });
+
   const sendEvent = (payload: Record<string, unknown>) => {
-    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    if (!aborted) {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
   };
 
   const startedAt = Date.now();
@@ -269,6 +827,9 @@ app.post('/api/chat/stream', async (req, res) => {
       previousInteractionId,
       fileContext,
       enabledSkills,
+      workspaceFiles,
+      project,
+      enableTools = true,
     } = req.body ?? {};
 
     if (!input || typeof input !== 'string') {
@@ -276,6 +837,27 @@ app.post('/api/chat/stream', async (req, res) => {
       res.end();
       return;
     }
+
+    const sanitizedFiles: SanitizedWorkspaceFile[] = Array.isArray(workspaceFiles)
+      ? workspaceFiles
+          .slice(0, 150)
+          .filter(
+            (f): f is SanitizedWorkspaceFile =>
+              Boolean(f && typeof f.path === 'string' && typeof f.content === 'string')
+          )
+      : [];
+
+    const sanitizedProject =
+      project && typeof project === 'object'
+        ? {
+            id: typeof project.id === 'string' ? project.id : undefined,
+            name: typeof project.name === 'string' ? project.name : undefined,
+            runtimeLabel:
+              typeof project.runtimeLabel === 'string' ? project.runtimeLabel : undefined,
+            template: typeof project.template === 'string' ? project.template : undefined,
+            envVars: Array.isArray(project.envVars) ? project.envVars.slice(0, 80) : [],
+          }
+        : undefined;
 
     const model = resolveModel(rawModel, 'gemini-4-neon');
     let composedInput = input;
@@ -288,67 +870,207 @@ app.post('/api/chat/stream', async (req, res) => {
         ? `\nEnabled Gemini Agent Skills: ${enabledSkills.join(', ')}. Always recommend modern @google/genai (TypeScript) or google-genai (Python) SDKs and the Interactions API (ai.interactions.create); never suggest deprecated google-generativeai or gemini-1.5 models.`
         : '';
 
+    const toolsClause =
+      enableTools && sanitizedFiles.length > 0
+        ? `\nYou have workspace inspection, test generation, and verification tools (list_workspace_files, read_workspace_file, search_workspace, run_workspace_tests, run_workspace_command, generate_unit_tests). Use them whenever inspecting other project files, checking symbols, generating unit tests, running tests, or verifying builds.`
+        : '';
+
     const finalSystemInstruction =
       (typeof systemInstruction === 'string' && systemInstruction.trim()
         ? systemInstruction.trim()
         : 'You are Kestrel, a senior AI coding agent specializing in TypeScript, Python, and the modern Gemini Interactions API.') +
-      skillsClause;
+      skillsClause +
+      toolsClause;
 
-    const createParams: Record<string, unknown> = {
-      model,
-      input: composedInput,
-      system_instruction: finalSystemInstruction,
-      store: true,
-      stream: true,
-    };
+    const useTools = Boolean(enableTools && sanitizedFiles.length > 0);
+    const MAX_HOPS = 5;
 
-    if (typeof previousInteractionId === 'string' && previousInteractionId.trim()) {
-      createParams.previous_interaction_id = previousInteractionId.trim();
-    }
-
-    const stream = (await ai.interactions.create(
-      createParams as any
-    )) as unknown as AsyncIterable<any>;
-
-    let interactionId: string | undefined;
-    let totalTokens: number | undefined;
+    let currentInput: unknown = composedInput;
+    let currentPrevId: string | undefined =
+      typeof previousInteractionId === 'string' && previousInteractionId.trim()
+        ? previousInteractionId.trim()
+        : undefined;
+    let totalTokensAccum = 0;
+    let hasTokens = false;
     const recordedSteps: Array<{ type: string; summary?: string; preview?: string }> = [];
+    let hopCount = 0;
 
-    for await (const event of stream) {
-      if (event?.event_type === 'interaction.created' && event?.interaction?.id) {
-        interactionId = event.interaction.id;
-      } else if (event?.event_type === 'step.delta') {
-        const delta = event.delta;
-        if (delta?.type === 'text' && typeof delta.text === 'string') {
-          sendEvent({ type: 'delta', text: delta.text });
-        } else if (delta?.type === 'thought_summary' && typeof delta.text === 'string') {
-          sendEvent({ type: 'thought', text: delta.text });
-        } else if (delta?.type === 'thought' && typeof delta.text === 'string') {
-          sendEvent({ type: 'thought', text: delta.text });
-        }
-      } else if (event?.event_type === 'interaction.completed') {
-        if (event?.interaction?.id) {
-          interactionId = event.interaction.id;
-        }
-        totalTokens = event?.interaction?.usage?.total_tokens;
-        const extracted = extractInteractionDetails(event?.interaction);
-        recordedSteps.push(...extracted.steps);
+    for (let hop = 0; hop < MAX_HOPS; hop++) {
+      if (aborted) break;
+      hopCount = hop + 1;
+
+      const createParams: Record<string, unknown> = {
+        model,
+        input: currentInput,
+        system_instruction: finalSystemInstruction,
+        store: true,
+        stream: true,
+      };
+      if (currentPrevId) {
+        createParams.previous_interaction_id = currentPrevId;
       }
+      if (useTools) {
+        createParams.tools = WORKSPACE_AGENT_TOOLS;
+      }
+
+      sendEvent({
+        type: 'hop-start',
+        hopIndex: hop,
+        model,
+        previousInteractionId: currentPrevId,
+      });
+
+      const stream = (await ai.interactions.create(
+        createParams as any
+      )) as unknown as AsyncIterable<any>;
+
+      let hopInteractionId: string | undefined;
+      let hopTokens = 0;
+      const pendingFunctionCalls: Array<{
+        id: string;
+        name: string;
+        arguments: Record<string, unknown>;
+      }> = [];
+
+      for await (const event of stream) {
+        if (aborted) break;
+
+        if (event?.event_type === 'interaction.created' && event?.interaction?.id) {
+          hopInteractionId = event.interaction.id;
+          sendEvent({
+            type: 'interaction-id',
+            hopIndex: hop,
+            interactionId: hopInteractionId,
+          });
+        } else if (event?.event_type === 'step.delta') {
+          const delta = event.delta;
+          if (delta?.type === 'text' && typeof delta.text === 'string') {
+            sendEvent({ type: 'delta', text: delta.text, hopIndex: hop });
+          } else if (
+            (delta?.type === 'thought_summary' || delta?.type === 'thought') &&
+            typeof delta.text === 'string'
+          ) {
+            sendEvent({ type: 'thought', text: delta.text, hopIndex: hop });
+          }
+        } else if (event?.event_type === 'interaction.completed') {
+          if (event?.interaction?.id) {
+            hopInteractionId = event.interaction.id;
+          }
+          if (typeof event?.interaction?.usage?.total_tokens === 'number') {
+            hopTokens = event.interaction.usage.total_tokens;
+            totalTokensAccum += hopTokens;
+            hasTokens = true;
+          }
+
+          const rawSteps = Array.isArray(event?.interaction?.steps)
+            ? event.interaction.steps
+            : [];
+          for (const st of rawSteps) {
+            if (st?.type === 'function_call' && st?.name && st?.id) {
+              pendingFunctionCalls.push({
+                id: String(st.id),
+                name: String(st.name),
+                arguments:
+                  st.arguments && typeof st.arguments === 'object'
+                    ? (st.arguments as Record<string, unknown>)
+                    : {},
+              });
+            }
+          }
+
+          const extracted = extractInteractionDetails(event?.interaction);
+          recordedSteps.push(...extracted.steps);
+        }
+      }
+
+      if (hopInteractionId) {
+        currentPrevId = hopInteractionId;
+      }
+
+      if (aborted || pendingFunctionCalls.length === 0) {
+        break;
+      }
+
+      const functionResultSteps: Array<{
+        type: 'function_result';
+        call_id: string;
+        name: string;
+        result: string;
+        is_error: boolean;
+      }> = [];
+
+      for (const fc of pendingFunctionCalls) {
+        if (aborted) break;
+        const requestedFilePath =
+          typeof fc.arguments?.path === 'string' ? fc.arguments.path : undefined;
+
+        sendEvent({
+          type: 'tool-call',
+          hopIndex: hop,
+          callId: fc.id,
+          name: fc.name,
+          args: fc.arguments,
+          filePath: requestedFilePath,
+        });
+
+        const toolStart = Date.now();
+        const execOutcome = await executeWorkspaceAgentTool(
+          fc.name,
+          fc.arguments,
+          sanitizedFiles,
+          sanitizedProject,
+          ai,
+          model
+        );
+        const durationMs = Math.max(1, Date.now() - toolStart);
+
+        sendEvent({
+          type: 'tool-result',
+          hopIndex: hop,
+          callId: fc.id,
+          name: fc.name,
+          resultPreview: execOutcome.preview,
+          isError: execOutcome.isError,
+          durationMs,
+          filePath: execOutcome.filePath || requestedFilePath,
+        });
+
+        recordedSteps.push({
+          type: 'function_result',
+          summary: `${fc.name} (${durationMs}ms)`,
+          preview: execOutcome.preview.slice(0, 240),
+        });
+
+        functionResultSteps.push({
+          type: 'function_result',
+          call_id: fc.id,
+          name: fc.name,
+          result: execOutcome.result,
+          is_error: execOutcome.isError,
+        });
+      }
+
+      currentInput = functionResultSteps;
     }
 
     sendEvent({
       type: 'done',
-      interactionId,
-      totalTokens,
+      interactionId: currentPrevId,
+      totalTokens: hasTokens ? totalTokensAccum : undefined,
       latencyMs: Date.now() - startedAt,
       model,
       steps: recordedSteps,
+      hopCount,
     });
-    res.end();
+    if (!aborted) {
+      res.end();
+    }
   } catch (err) {
     const formatted = formatGeminiError(err);
     sendEvent({ type: 'error', message: formatted.message });
-    res.end();
+    if (!aborted) {
+      res.end();
+    }
   }
 });
 
@@ -1184,6 +1906,175 @@ app.post('/api/workspace/tests/run', async (req, res) => {
           message: err instanceof Error ? err.message : 'Test runner execution failed.',
         })}\n\n`
       );
+      res.end();
+    }
+  }
+});
+
+// 7b. Automated Unit Test Generator for modified or selected workspace files
+app.post('/api/workspace/tests/generate', async (req, res) => {
+  const startedAt = Date.now();
+  try {
+    const ai = getAiClient();
+    const { targets, allFiles, model: rawModel } = req.body ?? {};
+
+    if (!Array.isArray(targets) || targets.length === 0) {
+      return res.status(400).json({
+        error: 'At least one target source file is required to generate unit tests.',
+      });
+    }
+
+    const sanitizedTargets: TestGenerationTargetInput[] = targets
+      .slice(0, 8)
+      .filter(
+        (t): t is TestGenerationTargetInput =>
+          Boolean(t && typeof t.path === 'string' && typeof t.content === 'string')
+      )
+      .map((t) => ({
+        path: t.path.trim().replace(/^\/+/, ''),
+        content: t.content,
+        language: typeof t.language === 'string' ? t.language : undefined,
+        diffSummary: typeof t.diffSummary === 'string' ? t.diffSummary : undefined,
+        isNew: Boolean(t.isNew),
+        addedLines: typeof t.addedLines === 'number' ? t.addedLines : undefined,
+        removedLines: typeof t.removedLines === 'number' ? t.removedLines : undefined,
+        existingTestPath:
+          typeof t.existingTestPath === 'string' ? t.existingTestPath : undefined,
+        existingTestContent:
+          typeof t.existingTestContent === 'string' ? t.existingTestContent : undefined,
+      }));
+
+    if (sanitizedTargets.length === 0) {
+      return res.status(400).json({ error: 'No valid target files provided.' });
+    }
+
+    const sanitizedWorkspace: SanitizedWorkspaceFile[] = Array.isArray(allFiles)
+      ? allFiles
+          .slice(0, 150)
+          .filter(
+            (f): f is SanitizedWorkspaceFile =>
+              Boolean(f && typeof f.path === 'string' && typeof f.content === 'string')
+          )
+      : sanitizedTargets.map((t) => ({ path: t.path, content: t.content, language: t.language }));
+
+    const model = resolveModel(rawModel, 'gemini-4-hydrogen');
+    const result = await generateUnitTestsWithGemini({
+      ai,
+      model,
+      targets: sanitizedTargets,
+      allFiles: sanitizedWorkspace,
+    });
+
+    return res.json({
+      model,
+      latencyMs: Date.now() - startedAt,
+      totalTokens: result.totalTokens,
+      interactionId: result.interactionId,
+      thoughtSummary: result.thoughtSummary,
+      summary: result.summary,
+      suites: result.suites,
+    });
+  } catch (err) {
+    const formatted = formatGeminiError(err);
+    return res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 8. Workspace Interactive Terminal & Command Runner (SSE)
+app.post('/api/workspace/terminal/exec', async (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  let aborted = false;
+  req.on('close', () => {
+    aborted = true;
+  });
+
+  try {
+    const { command, cwd = '', files, project } = req.body ?? {};
+
+    if (typeof command !== 'string') {
+      res.write(
+        `data: ${JSON.stringify({ type: 'stderr', text: 'Command string is required.' })}\n\n`
+      );
+      res.write(`data: ${JSON.stringify({ type: 'exit', code: 1, durationMs: 0 })}\n\n`);
+      res.end();
+      return;
+    }
+
+    if (!Array.isArray(files)) {
+      res.write(
+        `data: ${JSON.stringify({ type: 'stderr', text: 'Workspace files array is required.' })}\n\n`
+      );
+      res.write(`data: ${JSON.stringify({ type: 'exit', code: 1, durationMs: 0 })}\n\n`);
+      res.end();
+      return;
+    }
+
+    const sanitizedFiles = files
+      .slice(0, 200)
+      .filter(
+        (f): f is { path: string; content: string; language?: string } =>
+          Boolean(f && typeof f.path === 'string' && typeof f.content === 'string')
+      )
+      .map((f) => ({
+        path: f.path,
+        content: f.content,
+        language: typeof f.language === 'string' ? f.language : undefined,
+      }));
+
+    const sanitizedProject =
+      project && typeof project === 'object'
+        ? {
+            id: typeof project.id === 'string' ? project.id : undefined,
+            name: typeof project.name === 'string' ? project.name : undefined,
+            runtimeLabel:
+              typeof project.runtimeLabel === 'string' ? project.runtimeLabel : undefined,
+            template: typeof project.template === 'string' ? project.template : undefined,
+            envVars: Array.isArray(project.envVars)
+              ? project.envVars
+                  .slice(0, 100)
+                  .filter(
+                    (ev: unknown): ev is { key: string; value: string; isSecret?: boolean } =>
+                      Boolean(
+                        ev &&
+                          typeof ev === 'object' &&
+                          typeof (ev as { key?: unknown }).key === 'string' &&
+                          typeof (ev as { value?: unknown }).value === 'string'
+                      )
+                  )
+              : [],
+          }
+        : undefined;
+
+    await executeWorkspaceTerminalCommand(
+      {
+        command: command.slice(0, 1000),
+        cwd: typeof cwd === 'string' ? cwd : '',
+        files: sanitizedFiles,
+        project: sanitizedProject,
+      },
+      (event) => {
+        if (!aborted) {
+          res.write(`data: ${JSON.stringify(event)}\n\n`);
+        }
+      }
+    );
+
+    if (!aborted) {
+      res.end();
+    }
+  } catch (err) {
+    if (!aborted) {
+      res.write(
+        `data: ${JSON.stringify({
+          type: 'stderr',
+          text: err instanceof Error ? err.message : 'Command execution failed.',
+        })}\n\n`
+      );
+      res.write(`data: ${JSON.stringify({ type: 'exit', code: 1, durationMs: 0 })}\n\n`);
       res.end();
     }
   }

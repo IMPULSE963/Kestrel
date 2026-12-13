@@ -6,7 +6,9 @@ import {
   Copy,
   FileCode2,
   FileInput,
+  FlaskConical,
   GitCommit,
+  GitFork,
   History,
   Loader2,
   Plus,
@@ -14,11 +16,21 @@ import {
   Send,
   SlidersHorizontal,
   Trash2,
+  Wrench,
 } from 'lucide-react';
 import { usePlatform } from '../../store/PlatformContext';
 import { ROLE_PRESETS } from '../../data/defaults';
-import { ChatMessage, GeminiTextModel, TEXT_MODELS } from '../../types';
+import {
+  AgentExecutionStepNode,
+  AgentExecutionTurn,
+  ChatMessage,
+  GeminiTextModel,
+  TEXT_MODELS,
+  WorkspaceTestCaseResult,
+  WorkspaceTestSuite,
+} from '../../types';
 import { parseMarkdownCodeBlocks } from '../../lib/diff';
+import { AutoTestGeneratorPanel, TestGenSourceCandidate } from './AutoTestGeneratorPanel';
 
 export interface QueuedTaskRun {
   runId: string;
@@ -31,8 +43,20 @@ export interface QueuedTaskRun {
 interface AgentChatPanelProps {
   onOpenHistory?: (checkpointId?: string) => void;
   onOpenCommitModal?: () => void;
+  onOpenGraph?: (turnId?: string) => void;
   queuedTask?: QueuedTaskRun | null;
+  queuedChatPrompt?: { nonce: number; prompt: string } | null;
   onTaskSettled?: (stepId: string, outcome: 'completed' | 'blocked', note: string) => void;
+  sourceCandidates?: TestGenSourceCandidate[];
+  testSuites?: WorkspaceTestSuite[];
+  runningTests?: boolean;
+  onRunTestSuites?: (
+    targetSuitePaths?: string[],
+    overrideFiles?: Array<{ path: string; content: string; language?: string }>
+  ) => Promise<void> | void;
+  onOpenFileInEditor?: (filePath: string) => void;
+  onOpenTestsTab?: () => void;
+  onFixTestFailure?: (suite: WorkspaceTestSuite, testCase: WorkspaceTestCaseResult) => void;
 }
 
 interface AppliedEditRecord {
@@ -45,13 +69,24 @@ interface AppliedEditRecord {
 export function AgentChatPanel({
   onOpenHistory,
   onOpenCommitModal,
+  onOpenGraph,
   queuedTask,
+  queuedChatPrompt,
   onTaskSettled,
+  sourceCandidates = [],
+  testSuites = [],
+  runningTests = false,
+  onRunTestSuites,
+  onOpenFileInEditor,
+  onOpenTestsTab,
+  onFixTestFailure,
 }: AgentChatPanelProps) {
   const {
+    activeProject,
     files,
     activeFile,
     updateFileContent,
+    createFile,
     checkpoints,
     createCheckpoint,
     restoreFileFromCheckpoint,
@@ -63,6 +98,9 @@ export function AgentChatPanel({
     deleteThread,
     updateThread,
     recordTrace,
+    agentExecutionTurns,
+    addAgentExecutionTurn,
+    updateAgentExecutionTurn,
     pushToast,
     setManagedAgentActivity,
     workspaceChatDraft: input,
@@ -72,6 +110,7 @@ export function AgentChatPanel({
   } = usePlatform();
 
   const [showRoleEditor, setShowRoleEditor] = useState(false);
+  const [showTestGenPanel, setShowTestGenPanel] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [activeTaskTitle, setActiveTaskTitle] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -79,6 +118,47 @@ export function AgentChatPanel({
   const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const lastHandledRunIdRef = useRef<string | null>(null);
+  const lastHandledPromptNonceRef = useRef<number | null>(null);
+
+  const modifiedSourceCount = sourceCandidates.filter((c) => c.isModified).length;
+
+  const handleSaveGeneratedSuites = (
+    suites: Array<{ testPath: string; testCode: string; sourcePath: string }>
+  ): Array<{ path: string; content: string; language?: string }> => {
+    if (suites.length > 0) {
+      createCheckpoint(
+        `agent(tests): snapshot before writing ${suites.length} unit test suite${
+          suites.length === 1 ? '' : 's'
+        }`,
+        'agent'
+      );
+    }
+
+    const byPath = new Map<string, { path: string; content: string; language?: string }>(
+      files.map((f) => [f.path, { path: f.path, content: f.content, language: f.language }])
+    );
+
+    for (const s of suites) {
+      const existing = files.find((f) => f.path === s.testPath);
+      if (existing) {
+        updateFileContent(existing.id, s.testCode);
+        byPath.set(s.testPath, {
+          path: s.testPath,
+          content: s.testCode,
+          language: existing.language,
+        });
+      } else {
+        const created = createFile(s.testPath, s.testCode, { activate: false });
+        byPath.set(s.testPath, {
+          path: created.path,
+          content: s.testCode,
+          language: created.language,
+        });
+      }
+    }
+
+    return Array.from(byPath.values());
+  };
 
   const latestCheckpoint = checkpoints[0];
   const isActiveFileModified =
@@ -117,7 +197,7 @@ export function AgentChatPanel({
     }
   };
 
-  const handleApplyToFile = (blockKey: string, code: string) => {
+  const handleApplyToFile = (blockKey: string, code: string, executionTurnId?: string) => {
     // Capture a pre-apply snapshot so the user can revert directly from the agent session
     const cp = createCheckpoint(
       `agent(pre-apply): snapshot before editing ${activeFile.path}`,
@@ -133,6 +213,25 @@ export function AgentChatPanel({
         reverted: false,
       },
     }));
+    if (executionTurnId) {
+      updateAgentExecutionTurn(executionTurnId, (turn) => ({
+        ...turn,
+        nodes: [
+          ...turn.nodes,
+          {
+            id: `action-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            hopIndex: Math.max(0, ...turn.nodes.map((n) => n.hopIndex)),
+            kind: 'workspace_action',
+            title: 'Applied to File',
+            status: 'completed',
+            summary: `Updated ${activeFile.path} (snapshot ${cp.shortHash || cp.id.slice(-7)})`,
+            filePath: activeFile.path,
+            model: turn.model,
+            timestamp: new Date().toISOString(),
+          },
+        ],
+      }));
+    }
     pushToast(
       `Applied code to ${activeFile.path} (snapshot ${cp.shortHash || cp.id.slice(-7)} saved)`,
       'success'
@@ -158,12 +257,16 @@ export function AgentChatPanel({
       activeFile;
     const shouldAttachFile = attachActiveFile || Boolean(taskRun?.targetFilePath);
 
+    const turnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const turnNumber = agentExecutionTurns.length + 1;
+    const nowIso = new Date().toISOString();
+
     const userMsg: ChatMessage = {
       id: `msg-u-${Date.now()}`,
       role: 'user',
       text: promptText,
       attachedFilePath: shouldAttachFile ? effectiveFile.path : undefined,
-      timestamp: new Date().toISOString(),
+      timestamp: nowIso,
     };
 
     const assistantId = `msg-a-${Date.now() + 1}`;
@@ -173,8 +276,38 @@ export function AgentChatPanel({
       text: '',
       thoughtSummary: '',
       model: activeThread.model,
-      timestamp: new Date().toISOString(),
+      timestamp: nowIso,
+      executionTurnId: turnId,
+      toolCallCount: 0,
     };
+
+    const initialTurn: AgentExecutionTurn = {
+      id: turnId,
+      threadId: activeThread.id,
+      turnNumber,
+      prompt: promptText,
+      attachedFilePath: shouldAttachFile ? effectiveFile.path : undefined,
+      model: activeThread.model,
+      previousInteractionId: activeThread.previousInteractionId,
+      source: taskRun ? 'task' : 'chat',
+      status: 'running',
+      startedAt: nowIso,
+      nodes: [
+        {
+          id: `${turnId}-prompt`,
+          hopIndex: 0,
+          kind: 'user_prompt',
+          title: 'User Prompt',
+          status: 'completed',
+          summary: promptText.slice(0, 140),
+          detail: promptText,
+          filePath: shouldAttachFile ? effectiveFile.path : undefined,
+          model: activeThread.model,
+          timestamp: nowIso,
+        },
+      ],
+    };
+    addAgentExecutionTurn(initialTurn);
 
     const nextTitle =
       activeThread.messages.length === 0
@@ -185,7 +318,7 @@ export function AgentChatPanel({
       ...t,
       title: nextTitle,
       messages: [...t.messages, userMsg, placeholderAssistant],
-      updatedAt: new Date().toISOString(),
+      updatedAt: nowIso,
     }));
 
     if (!overridePrompt) setInput('');
@@ -203,7 +336,32 @@ export function AgentChatPanel({
     const startedAt = Date.now();
     let streamedText = '';
     let streamedThought = '';
+    let toolCallCount = 0;
+    const thoughtByHop: Record<number, string> = {};
+    const textByHop: Record<number, string> = {};
     let taskSettled = false;
+
+    const upsertTurnNode = (node: AgentExecutionStepNode) => {
+      updateAgentExecutionTurn(turnId, (turn) => {
+        const exists = turn.nodes.some((n) => n.id === node.id);
+        return {
+          ...turn,
+          nodes: exists
+            ? turn.nodes.map((n) => (n.id === node.id ? { ...n, ...node } : n))
+            : [...turn.nodes, node],
+        };
+      });
+    };
+
+    const completeRunningReasoningInHop = (hopIdx: number) => {
+      const targetId = `${turnId}-reasoning-${hopIdx}`;
+      updateAgentExecutionTurn(turnId, (turn) => ({
+        ...turn,
+        nodes: turn.nodes.map((n) =>
+          n.id === targetId && n.status === 'running' ? { ...n, status: 'completed' } : n
+        ),
+      }));
+    };
 
     const summarizeForTask = (raw: string) => {
       const cleaned = raw
@@ -226,6 +384,19 @@ export function AgentChatPanel({
             ? { path: effectiveFile.path, content: effectiveFile.content }
             : undefined,
           enabledSkills: skills.filter((s) => s.enabled).map((s) => s.name),
+          workspaceFiles: files.map((f) => ({
+            path: f.path,
+            content: f.content,
+            language: f.language,
+          })),
+          project: {
+            id: activeProject.id,
+            name: activeProject.name,
+            runtimeLabel: activeProject.runtimeLabel,
+            template: activeProject.template,
+            envVars: activeProject.envVars,
+          },
+          enableTools: true,
         }),
       });
 
@@ -264,7 +435,102 @@ export function AgentChatPanel({
             continue;
           }
 
-          if (evt.type === 'delta' && typeof evt.text === 'string') {
+          const hopIdx = typeof evt.hopIndex === 'number' ? evt.hopIndex : 0;
+
+          if (evt.type === 'interaction-id' && typeof evt.interactionId === 'string') {
+            updateAgentExecutionTurn(turnId, (turn) => ({
+              ...turn,
+              interactionId: evt.interactionId,
+            }));
+          } else if (evt.type === 'thought' && typeof evt.text === 'string') {
+            if (streamedThought.length === 0) {
+              setManagedAgentActivity('thinking', `${activeThread.model} thinking...`);
+            }
+            streamedThought += evt.text;
+            thoughtByHop[hopIdx] = (thoughtByHop[hopIdx] || '') + evt.text;
+            const currentHopThought = thoughtByHop[hopIdx];
+
+            upsertTurnNode({
+              id: `${turnId}-reasoning-${hopIdx}`,
+              hopIndex: hopIdx,
+              kind: 'reasoning',
+              title: hopIdx > 0 ? `Reasoning (Hop ${hopIdx + 1})` : 'Reasoning',
+              status: 'running',
+              summary: currentHopThought.trim().slice(0, 140),
+              detail: currentHopThought,
+              model: activeThread.model,
+              timestamp: new Date().toISOString(),
+            });
+
+            updateThread(activeThread.id, (t) => ({
+              ...t,
+              messages: t.messages.map((m) =>
+                m.id === assistantId ? { ...m, thoughtSummary: streamedThought } : m
+              ),
+            }));
+          } else if (evt.type === 'tool-call' && typeof evt.name === 'string') {
+            completeRunningReasoningInHop(hopIdx);
+            toolCallCount += 1;
+            setManagedAgentActivity('active', `Running tool: ${evt.name}`);
+
+            const argsObj =
+              evt.args && typeof evt.args === 'object'
+                ? (evt.args as Record<string, unknown>)
+                : {};
+            const argSummary =
+              typeof argsObj.path === 'string'
+                ? argsObj.path
+                : typeof argsObj.command === 'string'
+                ? argsObj.command
+                : typeof argsObj.query === 'string'
+                ? `query: ${argsObj.query}`
+                : Object.keys(argsObj).length > 0
+                ? JSON.stringify(argsObj)
+                : 'Inspecting active workspace';
+
+            upsertTurnNode({
+              id: `${turnId}-tool-${evt.callId || toolCallCount}`,
+              hopIndex: hopIdx,
+              kind: 'tool_call',
+              title: evt.name,
+              status: 'running',
+              toolName: evt.name,
+              toolArgs: argsObj,
+              filePath: typeof evt.filePath === 'string' ? evt.filePath : undefined,
+              summary: argSummary,
+              model: activeThread.model,
+              timestamp: new Date().toISOString(),
+            });
+
+            updateThread(activeThread.id, (t) => ({
+              ...t,
+              messages: t.messages.map((m) =>
+                m.id === assistantId ? { ...m, toolCallCount } : m
+              ),
+            }));
+          } else if (evt.type === 'tool-result' && typeof evt.name === 'string') {
+            const previewStr =
+              typeof evt.resultPreview === 'string' ? evt.resultPreview : 'Completed';
+            const firstLine = previewStr.split('\n')[0] || previewStr;
+
+            upsertTurnNode({
+              id: `${turnId}-tool-${evt.callId || toolCallCount}`,
+              hopIndex: hopIdx,
+              kind: 'tool_call',
+              title: evt.name,
+              status: evt.isError ? 'error' : 'completed',
+              toolName: evt.name,
+              isToolError: Boolean(evt.isError),
+              toolResult: previewStr,
+              durationMs: typeof evt.durationMs === 'number' ? evt.durationMs : undefined,
+              filePath: typeof evt.filePath === 'string' ? evt.filePath : undefined,
+              summary: firstLine,
+              model: activeThread.model,
+              timestamp: new Date().toISOString(),
+            });
+            setManagedAgentActivity('thinking', `Synthesizing ${evt.name} output...`);
+          } else if (evt.type === 'delta' && typeof evt.text === 'string') {
+            completeRunningReasoningInHop(hopIdx);
             if (streamedText.length === 0) {
               setManagedAgentActivity(
                 'active',
@@ -274,25 +540,75 @@ export function AgentChatPanel({
               );
             }
             streamedText += evt.text;
+            textByHop[hopIdx] = (textByHop[hopIdx] || '') + evt.text;
+            const currentHopText = textByHop[hopIdx];
+
+            upsertTurnNode({
+              id: `${turnId}-output-${hopIdx}`,
+              hopIndex: hopIdx,
+              kind: 'model_output',
+              title: 'Model Response',
+              status: 'running',
+              summary: currentHopText.replace(/\s+/g, ' ').trim().slice(0, 140),
+              detail: currentHopText,
+              model: activeThread.model,
+              timestamp: new Date().toISOString(),
+            });
+
             updateThread(activeThread.id, (t) => ({
               ...t,
               messages: t.messages.map((m) =>
                 m.id === assistantId ? { ...m, text: streamedText } : m
               ),
             }));
-          } else if (evt.type === 'thought' && typeof evt.text === 'string') {
-            if (streamedThought.length === 0) {
-              setManagedAgentActivity('thinking', `${activeThread.model} thinking...`);
-            }
-            streamedThought += evt.text;
-            updateThread(activeThread.id, (t) => ({
-              ...t,
-              messages: t.messages.map((m) =>
-                m.id === assistantId ? { ...m, thoughtSummary: streamedThought } : m
-              ),
-            }));
           } else if (evt.type === 'done') {
-            const latencyMs = typeof evt.latencyMs === 'number' ? evt.latencyMs : Date.now() - startedAt;
+            const latencyMs =
+              typeof evt.latencyMs === 'number' ? evt.latencyMs : Date.now() - startedAt;
+
+            updateAgentExecutionTurn(turnId, (turn) => {
+              const hasOutputNode = turn.nodes.some((n) => n.kind === 'model_output');
+              const finalizedNodes = turn.nodes.map((n) =>
+                n.status === 'running'
+                  ? {
+                      ...n,
+                      status: 'completed' as const,
+                      durationMs:
+                        n.kind === 'model_output' && typeof n.durationMs !== 'number'
+                          ? latencyMs
+                          : n.durationMs,
+                      tokens:
+                        n.kind === 'model_output' && typeof evt.totalTokens === 'number'
+                          ? evt.totalTokens
+                          : n.tokens,
+                    }
+                  : n
+              );
+              if (!hasOutputNode && streamedText) {
+                finalizedNodes.push({
+                  id: `${turnId}-output-final`,
+                  hopIndex: Math.max(0, ...finalizedNodes.map((n) => n.hopIndex)),
+                  kind: 'model_output',
+                  title: 'Model Response',
+                  status: 'completed',
+                  summary: streamedText.replace(/\s+/g, ' ').trim().slice(0, 140),
+                  detail: streamedText,
+                  model: activeThread.model,
+                  durationMs: latencyMs,
+                  tokens: evt.totalTokens,
+                  timestamp: new Date().toISOString(),
+                });
+              }
+              return {
+                ...turn,
+                interactionId: evt.interactionId || turn.interactionId,
+                status: 'completed',
+                finishedAt: new Date().toISOString(),
+                latencyMs,
+                totalTokens: evt.totalTokens,
+                nodes: finalizedNodes,
+              };
+            });
+
             updateThread(activeThread.id, (t) => ({
               ...t,
               previousInteractionId: evt.interactionId || t.previousInteractionId,
@@ -304,6 +620,7 @@ export function AgentChatPanel({
                       thoughtSummary: streamedThought || undefined,
                       latencyMs,
                       totalTokens: evt.totalTokens,
+                      toolCallCount,
                     }
                   : m
               ),
@@ -341,6 +658,28 @@ export function AgentChatPanel({
       }
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Failed to reach Gemini API.';
+      updateAgentExecutionTurn(turnId, (turn) => ({
+        ...turn,
+        status: 'error',
+        finishedAt: new Date().toISOString(),
+        latencyMs: Date.now() - startedAt,
+        nodes: [
+          ...turn.nodes.map((n) =>
+            n.status === 'running' ? { ...n, status: 'error' as const } : n
+          ),
+          {
+            id: `${turnId}-error`,
+            hopIndex: Math.max(0, ...turn.nodes.map((n) => n.hopIndex)),
+            kind: 'error',
+            title: 'Execution Error',
+            status: 'error',
+            summary: errMsg.slice(0, 140),
+            detail: errMsg,
+            model: activeThread.model,
+            timestamp: new Date().toISOString(),
+          },
+        ],
+      }));
       updateThread(activeThread.id, (t) => ({
         ...t,
         messages: t.messages.map((m) =>
@@ -375,6 +714,13 @@ export function AgentChatPanel({
     void handleSend(queuedTask.prompt, queuedTask);
   }, [queuedTask, isStreaming]);
 
+  useEffect(() => {
+    if (!queuedChatPrompt || isStreaming) return;
+    if (lastHandledPromptNonceRef.current === queuedChatPrompt.nonce) return;
+    lastHandledPromptNonceRef.current = queuedChatPrompt.nonce;
+    void handleSend(queuedChatPrompt.prompt);
+  }, [queuedChatPrompt, isStreaming]);
+
   const starterPrompts = [
     `Review ${activeFile.path} for modern @google/genai best practices`,
     'Migrate src/legacy-migration.ts to Interactions API',
@@ -392,6 +738,31 @@ export function AgentChatPanel({
           </p>
         </div>
         <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowTestGenPanel((v) => !v)}
+            title={
+              modifiedSourceCount > 0
+                ? `Auto-generate unit tests (${modifiedSourceCount} modified source file${
+                    modifiedSourceCount === 1 ? '' : 's'
+                  })`
+                : 'Open automated unit test generator'
+            }
+            className={`relative p-1.5 rounded-md transition-colors cursor-pointer ${
+              showTestGenPanel
+                ? 'bg-[#3B82F6]/20 text-[#60A5FA]'
+                : modifiedSourceCount > 0
+                ? 'text-[#60A5FA] hover:bg-[#181C24]'
+                : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181C24]'
+            }`}
+          >
+            <FlaskConical className="w-4 h-4" />
+            {modifiedSourceCount > 0 && (
+              <span className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] px-0.5 rounded-full bg-[#3B82F6] text-[9px] font-mono font-semibold text-white flex items-center justify-center tabular-nums">
+                {modifiedSourceCount}
+              </span>
+            )}
+          </button>
           {onOpenCommitModal && (
             <button
               type="button"
@@ -400,6 +771,16 @@ export function AgentChatPanel({
               className="p-1.5 rounded-md text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181C24] transition-colors cursor-pointer"
             >
               <GitCommit className="w-4 h-4" />
+            </button>
+          )}
+          {onOpenGraph && (
+            <button
+              type="button"
+              onClick={() => onOpenGraph()}
+              title="Open step-by-step Execution Graph"
+              className="p-1.5 rounded-md text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181C24] transition-colors cursor-pointer"
+            >
+              <GitFork className="w-4 h-4" />
             </button>
           )}
           {onOpenHistory && (
@@ -442,6 +823,45 @@ export function AgentChatPanel({
           </button>
         </div>
       </div>
+
+      {showTestGenPanel ? (
+        <AutoTestGeneratorPanel
+          projectId={activeProject.id}
+          projectName={activeProject.name}
+          sourceCandidates={sourceCandidates}
+          allFiles={files}
+          activeModel={activeThread.model}
+          activeThreadId={activeThread.id}
+          testSuites={testSuites}
+          runningTests={runningTests}
+          onSaveGeneratedSuites={handleSaveGeneratedSuites}
+          onRunTestSuites={(paths, overrideFiles) => onRunTestSuites?.(paths, overrideFiles)}
+          onOpenFileInEditor={(path) => onOpenFileInEditor?.(path)}
+          onOpenTestsTab={() => onOpenTestsTab?.()}
+          onFixTestFailure={(suite, testCase) => onFixTestFailure?.(suite, testCase)}
+          onRecordExecutionTurn={(turn) =>
+            addAgentExecutionTurn({
+              ...turn,
+              turnNumber: agentExecutionTurns.length + 1,
+            })
+          }
+          onRecordTrace={(summary, latencyMs, status, model, tokens) =>
+            recordTrace({
+              pillar: 'workspace',
+              action: 'Auto Unit Test Generator',
+              model: model as GeminiTextModel,
+              latencyMs,
+              totalTokens: tokens,
+              status,
+              requestSummary: summary.slice(0, 180),
+              responseSummary: summary.slice(0, 240),
+            })
+          }
+          onToast={pushToast}
+          onClose={() => setShowTestGenPanel(false)}
+        />
+      ) : (
+      <>
 
       {/* Controls: Thread + Model + Role */}
       <div className="px-4 py-2.5 space-y-2 border-b border-[#242A35] bg-[#0F1218]">
@@ -648,7 +1068,13 @@ export function AgentChatPanel({
                                       <>
                                         <button
                                           type="button"
-                                          onClick={() => handleApplyToFile(blockKey, seg.content)}
+                                          onClick={() =>
+                                            handleApplyToFile(
+                                              blockKey,
+                                              seg.content,
+                                              msg.executionTurnId
+                                            )
+                                          }
                                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-[#60A5FA] hover:bg-[#3B82F6]/15 transition-colors cursor-pointer"
                                         >
                                           <FileInput className="w-3 h-3" />
@@ -697,11 +1123,52 @@ export function AgentChatPanel({
                     )}
                   </div>
                 )}
+
+                {!isUser && msg.executionTurnId && onOpenGraph && (
+                  <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[#64748B]">
+                    <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+                      {typeof msg.toolCallCount === 'number' && msg.toolCallCount > 0 && (
+                        <span className="inline-flex items-center gap-1 text-amber-400/90">
+                          <Wrench className="w-3 h-3" />
+                          <span>
+                            {msg.toolCallCount} tool call{msg.toolCallCount === 1 ? '' : 's'}
+                          </span>
+                        </span>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onOpenGraph(msg.executionTurnId)}
+                      className="inline-flex items-center gap-1 text-[#60A5FA] hover:underline cursor-pointer"
+                    >
+                      <GitFork className="w-3 h-3" />
+                      <span>Inspect in Graph</span>
+                    </button>
+                  </div>
+                )}
               </div>
             );
           })
         )}
       </div>
+
+      {/* Modified Files Auto-Test Quick Strip */}
+      {modifiedSourceCount > 0 && (
+        <div className="px-3 py-1.5 border-t border-[#242A35] bg-[#141923] flex items-center justify-between gap-2 text-xs">
+          <span className="text-[#94A3B8] truncate tabular-nums">
+            <strong className="text-[#F1F5F9] font-medium">{modifiedSourceCount}</strong> modified
+            source file{modifiedSourceCount === 1 ? '' : 's'} ready for unit tests
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowTestGenPanel(true)}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#3B82F6]/15 hover:bg-[#3B82F6]/25 border border-[#3B82F6]/35 text-[11px] font-medium text-[#60A5FA] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FlaskConical className="w-3 h-3" />
+            <span>Generate Tests</span>
+          </button>
+        </div>
+      )}
 
       {/* Composer */}
       <div className="p-3 border-t border-[#242A35] bg-[#0F1218] space-y-2">
@@ -777,6 +1244,8 @@ export function AgentChatPanel({
           </div>
         </form>
       </div>
+      </>
+      )}
     </aside>
   );
 }

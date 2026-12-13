@@ -72,7 +72,14 @@ function StatusPulseIcon({
           className="absolute inset-0 rounded-full border border-[#3B82F6]/80 bg-[#3B82F6]/20 pointer-events-none"
           initial={{ scale: 0.9, opacity: 0.7 }}
           animate={{ scale: [0.9, 1.9], opacity: [0.7, 0] }}
-          transition={{ duration: 1.15, repeat: Infinity, ease: 'easeOut' }}
+          transition={{ duration: 1.25, repeat: Infinity, ease: 'easeOut' }}
+        />
+      )}
+
+      {status === 'passed' && (
+        <span
+          aria-hidden="true"
+          className="absolute inset-0 rounded-full border border-emerald-400/45 bg-emerald-400/15 pointer-events-none animate-test-passed-halo"
         />
       )}
 
@@ -92,16 +99,16 @@ function StatusPulseIcon({
       )}
 
       {status === 'running' ? (
-        <Loader2 className={`${className} animate-spin text-[#3B82F6] relative z-10`} />
+        <Loader2 className={`${className} animate-test-status-spin text-[#3B82F6] relative z-10`} />
       ) : status === 'passed' ? (
         <motion.span
           key={`passed-icon-${pulseId}`}
           className="inline-flex relative z-10"
           initial={pulseId > 0 ? { scale: 0.65, opacity: 0.7 } : false}
-          animate={{ scale: [0.65, 1.18, 1], opacity: 1 }}
+          animate={{ scale: pulseId > 0 ? [0.65, 1.18, 1] : 1, opacity: 1 }}
           transition={{ duration: 0.26, ease: EASE_OUT_EXPO }}
         >
-          <CheckCircle2 className={`${className} text-emerald-400`} />
+          <CheckCircle2 className={`${className} text-emerald-400 animate-test-passed-breath`} />
         </motion.span>
       ) : status === 'failed' ? (
         <motion.span
@@ -493,7 +500,7 @@ export function TestRunner({
                   transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
                   className="flex items-center gap-1.5 text-[11px] text-[#93C5FD] font-mono truncate"
                 >
-                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  <StatusPulseIcon status="running" className="w-3 h-3" />
                   <span className="truncate">{summary.activeTestName}</span>
                 </motion.div>
               )}

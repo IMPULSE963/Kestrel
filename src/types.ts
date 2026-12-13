@@ -184,6 +184,8 @@ export interface ChatMessage {
   attachedFilePath?: string;
   timestamp: string;
   error?: string;
+  executionTurnId?: string;
+  toolCallCount?: number;
 }
 
 export interface ChatThread {
@@ -354,3 +356,140 @@ export interface ExecutionTrace {
   steps?: TraceStep[];
   timestamp: string;
 }
+
+export interface LinkedDriveFileMeta {
+  driveFileId: string;
+  driveFileName: string;
+  mimeType: string;
+}
+
+export type DriveMountSyncStatus = 'idle' | 'pending' | 'syncing' | 'synced' | 'error';
+
+export interface MountedDriveDirectory {
+  driveFolderId: string;
+  driveFolderName: string;
+  mountRootPath: string;
+  fileCount: number;
+  mountedAt: string;
+  autoSync: boolean;
+  syncStatus: DriveMountSyncStatus;
+  pendingCount: number;
+  lastSyncedAt?: string;
+  lastAutoSyncedAt?: string;
+  lastSyncError?: string;
+}
+
+export type ProjectTemplateId =
+  | 'gemini-agent'
+  | 'react-vite'
+  | 'node-express'
+  | 'python-service'
+  | 'nextjs-app'
+  | 'blank'
+  | 'clone';
+export type ProjectAccentColor = 'blue' | 'emerald' | 'amber' | 'violet' | 'cyan';
+
+export interface ProjectEnvVar {
+  id: string;
+  key: string;
+  value: string;
+  isSecret?: boolean;
+}
+
+export interface ProjectMetadata {
+  id: string;
+  name: string;
+  description: string;
+  template: Exclude<ProjectTemplateId, 'clone'>;
+  runtimeLabel: string;
+  accentColor: ProjectAccentColor;
+  envVars: ProjectEnvVar[];
+  collabRoomId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LastDriveAutoSyncInfo {
+  timestamp: string;
+  folderName: string;
+  mountRootPath: string;
+  filesPushed: number;
+}
+
+export type AgentGraphNodeKind =
+  | 'user_prompt'
+  | 'reasoning'
+  | 'tool_call'
+  | 'model_output'
+  | 'workspace_action'
+  | 'error';
+
+export type AgentGraphNodeStatus = 'running' | 'completed' | 'error';
+
+export interface AgentExecutionStepNode {
+  id: string;
+  hopIndex: number;
+  kind: AgentGraphNodeKind;
+  title: string;
+  status: AgentGraphNodeStatus;
+  summary?: string;
+  detail?: string;
+  toolName?: string;
+  toolArgs?: Record<string, unknown>;
+  toolResult?: string;
+  isToolError?: boolean;
+  filePath?: string;
+  model?: string;
+  durationMs?: number;
+  tokens?: number;
+  timestamp: string;
+}
+
+export interface AgentExecutionTurn {
+  id: string;
+  threadId: string;
+  turnNumber: number;
+  prompt: string;
+  attachedFilePath?: string;
+  model: GeminiTextModel;
+  source: 'chat' | 'task' | 'quick-action';
+  interactionId?: string;
+  previousInteractionId?: string;
+  status: 'running' | 'completed' | 'error';
+  startedAt: string;
+  finishedAt?: string;
+  latencyMs?: number;
+  totalTokens?: number;
+  nodes: AgentExecutionStepNode[];
+}
+
+export interface ProjectEnvironmentSnapshot {
+  files: WorkspaceFile[];
+  activeFileId: string;
+  checkpoints: Checkpoint[];
+  skills: AgentSkill[];
+  mcpServers: McpServerConfig[];
+  threads: ChatThread[];
+  activeThreadId: string;
+  promptSchema: PromptSchemaDraft;
+  workflowNodes: WorkflowNode[];
+  arenaRuns: ArenaRun[];
+  evalCases: EvalCase[];
+  traces: ExecutionTrace[];
+  agentExecutionTurns?: AgentExecutionTurn[];
+  quickAskModel: GeminiTextModel;
+  taskPlan: TaskPlan;
+  tokenBudgetConfig: TokenBudgetConfig;
+  linkedDriveFiles: Record<string, LinkedDriveFileMeta>;
+  mountedDriveDirectories: MountedDriveDirectory[];
+  lastDriveAutoSync: LastDriveAutoSyncInfo | null;
+}
+
+export interface ProjectEnvironmentStats {
+  fileCount: number;
+  checkpointCount: number;
+  mountedDriveCount: number;
+  threadCount: number;
+}
+
+
